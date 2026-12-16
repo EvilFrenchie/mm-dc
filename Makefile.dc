@@ -1,0 +1,293 @@
+# Makefile.dc - Majora's Mask, Dreamcast build (KallistiOS)
+#
+#   source /opt/toolchains/dc/kos/environ.sh
+#   python3 pc_tools/dc_check_rom.py /path/to/dump.z64   # once
+#   pc_tools/dc_extract.sh                               # once: ROM -> extracted/n64-us
+#   gmake -f Makefile.dc -j8                             # zelda.elf
+#
+# Adapted from oot-dc's Makefile.dc. The object list is
+# generated from spec/spec by pc_tools/dc_objects.py; everything, overlays included, is
+# linked statically into one ELF.
+#
+# Not done yet: the asset segments (MM's pc_tools/dc_assets.py does not exist yet), the
+# AICA sample table for MM's soundfonts, and the disc image rules.
+
+include $(KOS_BASE)/Makefile.rules
+
+VERSION       := n64-us
+VERSION_MACRO := $(shell echo $(VERSION) | tr a-z-. A-Z__)
+EXTRACTED_DIR := extracted/$(VERSION)
+BUILD_DIR     := build_dc
+ASSET_DIR     := $(BUILD_DIR)/assets
+TARGET        := zelda.elf
+PYTHON        ?= .venv/bin/python3
+
+CC := kos-cc
+
+# LTO knob, as in oot-dc: kos-cc injects -flto=auto before our args, so LTO=0 appends a
+# trailing -fno-lto (last flag wins) to compile and link.
+LTO ?= 1
+LTO_FLAGS := $(if $(filter 0,$(LTO)),-fno-lto,)
+
+DEBUG_FEATURES ?= 0
+DEBUG_FLAGS := $(if $(filter 0,$(DEBUG_FEATURES)),-DDEBUG_FEATURES=0 -DNDEBUG,-DDEBUG_FEATURES=1)
+
+# The defines MM's own Makefile passes (GBI, version, MML), plus the oot-dc platform
+# set: LINUX selects the PC/Dreamcast paths in the shared platform code, NON_MATCHING and
+# AVOID_UB pick the portable C over the byte-matching variants. No -Iinclude/libc: on
+# the Dreamcast newlib provides the C library headers.
+CFLAGS := -Os -flto -Wall -std=gnu23 -funsigned-char -DLINUX -D_LANGUAGE_C -DMM_VERSION=$(VERSION_MACRO) \
+    -DF3DEX_GBI_2 -DF3DEX_GBI_PL -DGBI_DOWHILE -DGBI_DEBUG \
+    $(DEBUG_FLAGS) -DNON_MATCHING -DAVOID_UB -DMML_VERSION=MML_VERSION_MM \
+    -DBUILD_CREATOR='"zelda@srd44"' -DBUILD_DATE='"00-07-31"' -DBUILD_TIME='"17:04:16"' \
+    -Wno-incompatible-pointer-types -Wno-int-conversion \
+    -g1 -fno-toplevel-reorder -fwrapv -Wstrict-overflow=3 \
+    -Iinclude -Iinclude/dcaudio -Isrc -I. -I$(EXTRACTED_DIR) -I$(BUILD_DIR) \
+    -include include/dc/libc_compat.h
+CFLAGS += $(LTO_FLAGS) $(EXTRA_CFLAGS)
+
+# Debug information for bug reports (pause screen and VMU, src/code/z_play.c and
+# src/dreamcast/dc_prof.c): off unless DC_DEBUG_INFO=1. It needs the frame timers of the hitch
+# log, kept silent unless the build asks for the hitch log itself.
+DC_DEBUG_INFO ?= 0
+ifeq ($(DC_DEBUG_INFO),1)
+CFLAGS += -DDC_DEBUG_INFO -DDC_PERF_HUD
+# stall watchdog and crash reporter on the TV and VMU (src/dreamcast/dc_diag.c)
+ifeq ($(findstring DC_NO_DIAG,$(EXTRA_CFLAGS)),)
+CFLAGS += -DDC_DIAG
+endif
+ifeq ($(findstring DC_HITCH_LOG,$(EXTRA_CFLAGS)),)
+CFLAGS += -DDC_HITCH_LOG -DDC_HITCH_QUIET
+endif
+endif
+
+# SH4 math: sh4zam, vendored as a submodule (third_party/sh4zam, pinned) and built here, so
+# this port can track upstream without touching the kos-ports copy other projects link.
+SHZ_DIR     := third_party/sh4zam
+SHZ_DEFINES := -DSHZ_BACKEND=SHZ_SH4 -DSHZ_TLS_MODEL=SHZ_TLS_IMPLICIT
+SHZ_SRCS    := source/shz_version.c source/sh4/shz_complex_sh4.c source/sh4/shz_matrix_sh4.c \
+               source/sh4/shz_xmtrx_sh4.s source/sh4/shz_mem_sh4.s \
+               source/sw/shz_complex_sw.c source/sw/shz_matrix_sw.c source/sw/shz_xmtrx_sw.c
+SHZ_OBJECTS := $(addprefix $(BUILD_DIR)/$(SHZ_DIR)/,$(addsuffix .o,$(basename $(SHZ_SRCS))))
+CFLAGS      += -I$(SHZ_DIR)/include $(SHZ_DEFINES)
+
+LIBS := -lm
+
+# ---- objects ---------------------------------------------------------------------------
+
+OBJECTS_MK := $(BUILD_DIR)/objects.mk
+SPEC_PP    := $(BUILD_DIR)/spec
+$(OBJECTS_MK) $(SPEC_PP) &: spec/spec pc_tools/dc_objects.py
+	$(PYTHON) pc_tools/dc_objects.py $(OBJECTS_MK) $(SPEC_PP)
+-include $(OBJECTS_MK)
+
+# ---- files generated from the extracted ROM (same tools and rules as the decomp's Makefile)
+
+ZAPD      := tools/ZAPD/ZAPD.out
+MKDMADATA := tools/buildtools/mkdmadata
+SCHC      := $(PYTHON) tools/buildtools/schc.py
+
+# Every extracted texture and blob as a C include. ZAPD writes them as u64 arrays, which
+# is the layout the renderer expects (it swaps each 64-bit word back to N64 order).
+TEXTURE_INCS := $(patsubst $(EXTRACTED_DIR)/%.png,$(BUILD_DIR)/%.inc.c,$(shell find $(EXTRACTED_DIR)/assets -name '*.png' 2>/dev/null))
+BLOB_INCS    := $(patsubst $(EXTRACTED_DIR)/%.bin,$(BUILD_DIR)/%.bin.inc.c,$(shell find $(EXTRACTED_DIR)/assets -name '*.bin' 2>/dev/null))
+SCHEDULE_INCS := $(patsubst %.schl,$(BUILD_DIR)/%.schl.inc,$(shell find src -name '*.schl'))
+DMADATA_H    := $(BUILD_DIR)/dmadata/dmadata_table_spec.h
+# Audio tables and size headers (atblgen/sfc, sizes read from the ROM's own tables)
+AUDIO_H      := $(addprefix $(BUILD_DIR)/assets/audio/,samplebank_table.h soundfont_table.h sequence_sizes.h soundfont_sizes.h sequence_font_table.inc)
+GENERATED    := $(TEXTURE_INCS) $(BLOB_INCS) $(SCHEDULE_INCS) $(DMADATA_H) $(AUDIO_H)
+
+$(AUDIO_H) &: pc_tools/dc_audio_headers.py $(EXTRACTED_DIR)/baserom/code
+	$(PYTHON) pc_tools/dc_audio_headers.py
+
+generated: $(GENERATED)
+
+$(BUILD_DIR)/assets/%.inc.c: $(EXTRACTED_DIR)/assets/%.png
+	@mkdir -p $(dir $@)
+	@$(ZAPD) btex -eh -tt $(subst .,,$(suffix $*)) -i $< -o $@
+
+$(BUILD_DIR)/assets/%.bin.inc.c: $(EXTRACTED_DIR)/assets/%.bin
+	@mkdir -p $(dir $@)
+	@$(ZAPD) bblb -eh -i $< -o $@
+
+$(BUILD_DIR)/%.schl.inc: %.schl
+	@mkdir -p $(dir $@)
+	$(SCHC) -o $@ $<
+
+$(DMADATA_H): $(SPEC_PP)
+	@mkdir -p $(dir $@)
+	$(MKDMADATA) $< $@ $(BUILD_DIR)/dmadata/compress_ranges.txt
+
+CODE_OBJECTS    := $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(DC_CODE_SRCS))
+OVERLAY_OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(DC_OVERLAY_SRCS))
+OVL_RESET_C     := $(BUILD_DIR)/ovl_reset_registry.c
+OVL_RESET_O     := $(BUILD_DIR)/ovl_reset_registry.o
+ALL_OBJECTS     := $(CODE_OBJECTS) $(OVERLAY_OBJECTS) $(OVL_RESET_O) $(SHZ_OBJECTS)
+
+# Any source may include a generated texture or table; build them all first.
+$(ALL_OBJECTS): | $(GENERATED)
+
+# archive_*.elf hold archive members at offset 0 for packing; their symbols are not addresses
+ASSET_ELFS    := $(filter-out $(ASSET_DIR)/archive_%.elf,$(wildcard $(ASSET_DIR)/*.elf))
+ASSET_SYMBOLS := $(foreach elf,$(ASSET_ELFS),-Wl,--just-symbols=$(elf))
+
+# Keep the audio table entry arrays (--gc-sections would drop them as unreferenced).
+KEEP_AUDIO := -Wl,--undefined=_sSequenceTableEntries \
+              -Wl,--undefined=_sSoundFontTableEntries \
+              -Wl,--undefined=_sSampleBankTableEntries
+
+all: $(TARGET)
+
+# Build id (commit, '+' when src/ has uncommitted changes, build time) for the debug screen.
+# The header is replaced only when the commit or the dirty mark changes (a newer .tmp is
+# simply left behind otherwise).
+DC_BUILD_ID_H := $(BUILD_DIR)/dc_build_id.h
+.PHONY: FORCE
+$(DC_BUILD_ID_H): FORCE
+	@mkdir -p $(dir $@)
+	@id="$$(git rev-parse --short HEAD 2>/dev/null)$$(git diff --quiet HEAD -- src 2>/dev/null || echo +)"; \
+	 echo "#define DC_BUILD_ID \"$$id $$(date +%m-%d\ %H:%M)\"" > $@.tmp; \
+	 if [ ! -f $@ ] || [ "$$(cut -d' ' -f3 $@)" != "$$(cut -d' ' -f3 $@.tmp)" ]; then mv -f $@.tmp $@; fi
+$(BUILD_DIR)/src/dreamcast/dc_build_id.o: $(DC_BUILD_ID_H)
+
+$(TARGET): $(ALL_OBJECTS) | check-assets
+	kos-cc $(ALL_OBJECTS) -o $@ $(ASSET_SYMBOLS) $(KEEP_AUDIO) $(LIBS) $(LTO_FLAGS) $(EXTRA_LDFLAGS)
+
+# Compile everything without linking: the porting work-list. `-k` keeps going past
+# errors so one run shows every file that still needs a Dreamcast patch.
+objects: $(ALL_OBJECTS)
+code: $(CODE_OBJECTS)
+overlays: $(OVERLAY_OBJECTS)
+
+check-assets:
+	@if [ ! -f "$(ASSET_DIR)/segments.elf" ]; then \
+		echo "Error: no asset segments in $(ASSET_DIR). Run: gmake -f Makefile.dc assets"; \
+		exit 1; \
+	fi
+
+# Game data: assets_dc/*.bin + build_dc/assets/*.elf + segments.elf + src/dreamcast/vrom_table.h
+assets: $(GENERATED)
+	$(PYTHON) pc_tools/dc_assets.py
+
+check-extracted:
+	@if [ ! -d "$(EXTRACTED_DIR)/assets" ]; then \
+		echo "Error: $(EXTRACTED_DIR) missing. Run pc_tools/dc_check_rom.py <dump> then pc_tools/dc_extract.sh."; \
+		exit 1; \
+	fi
+
+# ---- compile rules (optimisation levels as in oot-dc) ------------------------------------
+
+# sh4zam (own flags: none of the game's defines)
+$(BUILD_DIR)/$(SHZ_DIR)/%.o: $(SHZ_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -I$(SHZ_DIR)/include $(SHZ_DEFINES) -c $< -o $@
+
+$(BUILD_DIR)/$(SHZ_DIR)/%.o: $(SHZ_DIR)/%.s
+	@mkdir -p $(dir $@)
+	$(CC) -c $< -o $@
+
+# Renderer and platform layer
+$(BUILD_DIR)/src/dreamcast/%.o: src/dreamcast/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -O2 -c $< -o $@
+
+# Audio engine
+$(BUILD_DIR)/src/audio/%.o: src/audio/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -O2 -c $< -o $@
+
+# Audio tables without LTO so the entry arrays are not garbage-collected
+$(BUILD_DIR)/src/audio/tables/%.o: src/audio/tables/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fno-lto -c $< -o $@
+
+# GCC 14 LTO ICEs in the long-double printf support (seen in oot-dc); keep libc out of LTO
+$(BUILD_DIR)/src/libultra/libc/%.o: src/libultra/libc/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@ -fno-lto
+
+# Overlays compile through a generated wrapper that adds a reset for their static variables
+# (pc_tools/dc_ovl_statics.py): on the N64 every overlay load starts from fresh data.
+OVLWRAP_DIR := $(BUILD_DIR)/ovlwrap
+$(BUILD_DIR)/src/overlays/%.o: src/overlays/%.c pc_tools/dc_ovl_statics.py
+	@mkdir -p $(dir $@)
+	@$(PYTHON) pc_tools/dc_ovl_statics.py wrap $< $(OVLWRAP_DIR)/$*.c -- $(CC) $(CFLAGS)
+	$(CC) $(CFLAGS) -c $(OVLWRAP_DIR)/$*.c -o $@
+
+$(OVL_RESET_C): $(OBJECTS_MK) pc_tools/dc_ovl_statics.py
+	@mkdir -p $(dir $@)
+	$(PYTHON) pc_tools/dc_ovl_statics.py registry $(OBJECTS_MK) $@
+
+$(OVL_RESET_O): $(OVL_RESET_C)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/src/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# ---- AICA audio (sample pool + table for the AICA voice driver) --------------------------
+# The transcoder needs numpy + scipy (tools/aica/transcode.py). AICA_PYTHON can point at any
+# interpreter that has them. AICA_REVERB=1 bakes oot-dc's light reverb into the samples.
+AICA_PYTHON ?= $(PYTHON)
+AICA_REVERB ?= 1
+AICA_TABLES := $(BUILD_DIR)/aica/audio_tables.json
+AICA_TOOLS  := $(wildcard tools/aica/*.py)
+
+$(AICA_TABLES): pc_tools/dc_audio_tables.py $(EXTRACTED_DIR)/baserom/code
+	$(PYTHON) pc_tools/dc_audio_tables.py $@
+
+src/audio/lib/aica_sample_table.c src/audio/lib/aica_sample_table.h assets_dc/adpcm_pool.bin &: \
+		assets_dc/Audiobank.bin assets_dc/Audiotable.bin $(AICA_TABLES) $(AICA_TOOLS)
+	AICA_REVERB=$(AICA_REVERB) PYTHONPATH=tools/aica $(AICA_PYTHON) tools/aica/emit_table.py \
+		--audiobank assets_dc/Audiobank.bin --audiotable assets_dc/Audiotable.bin --tables $(AICA_TABLES) \
+		--outdir src/audio/lib --incdir src/audio/lib --pool assets_dc/adpcm_pool.bin
+
+audio: src/audio/lib/aica_sample_table.c
+
+# ---- disc images (mkdcdisc) -------------------------------------------------------------
+# The game probes /pc (dcload) then /cd at boot, so the same ELF runs from either.
+
+DISC_NAME   ?= MM DC
+DISC_AUTHOR ?= mm-dc
+CDI         ?= mm.cdi
+CDI_ODE     ?= mm-ode.cdi
+
+cdi: $(CDI)
+cdi-ode: $(CDI_ODE)
+
+# Link's animations, packed to stay resident in about half the RAM (src/linux/reimpl.c)
+ANIM_PACKED := assets_dc/link_animetion.daz
+$(ANIM_PACKED): assets_dc/link_animetion.bin pc_tools/dc_pack_anim.py
+	$(PYTHON) pc_tools/dc_pack_anim.py $< $@
+
+# Files re-read on every scene change, kept LZ4-packed in RAM (src/linux/reimpl.c)
+LZC_PACKED := $(addprefix assets_dc/,gameplay_keep.lzc object_link_child.lzc parameter_static.lzc)
+assets_dc/%.lzc: assets_dc/%.bin pc_tools/dc_pack_lzc.py
+	$(PYTHON) pc_tools/dc_pack_lzc.py $< $@
+
+# Function table for the on-console profiler (src/dreamcast/dc_prof.c, -DDC_PROFILE builds)
+PROF_SYMS := assets_dc/prof_syms.bin
+$(PROF_SYMS): $(TARGET) pc_tools/dc_prof_syms.py
+	$(PYTHON) pc_tools/dc_prof_syms.py $(TARGET) $@ $(KOS_CC_BASE)/bin/$(KOS_CC_PREFIX)-nm
+
+$(CDI): $(TARGET) $(ANIM_PACKED) $(LZC_PACKED) $(PROF_SYMS)
+	rm -f $@
+	mkdcdisc -a "$(DISC_AUTHOR)" -n "$(DISC_NAME)" -d assets_dc -e $(TARGET) -o $@
+
+# -N: no data-track padding (small image for ODEs / emulators; not for CD-R)
+$(CDI_ODE): $(TARGET) $(ANIM_PACKED) $(LZC_PACKED) $(PROF_SYMS)
+	rm -f $@
+	mkdcdisc -a "$(DISC_AUTHOR)" -n "$(DISC_NAME)" -d assets_dc -e $(TARGET) -o $@ -N
+
+clean-disc:
+	rm -f $(CDI) $(CDI_ODE)
+
+# ---- housekeeping ------------------------------------------------------------------------
+
+clean:
+	rm -rf $(BUILD_DIR)/src $(TARGET)
+
+clean-all: clean
+	rm -rf $(BUILD_DIR) assets_dc
+
+.PHONY: all generated assets audio objects code overlays cdi cdi-ode clean-disc clean clean-all check-assets check-extracted

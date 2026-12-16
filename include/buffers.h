@@ -1,0 +1,76 @@
+#ifndef BUFFERS_H
+#define BUFFERS_H
+
+#include "assert.h"
+#include "gfx.h"
+#include "macros.h"
+#include "stack.h"
+#include "z64save.h"
+
+typedef union {
+    u16 framebufferHiRes[HIRES_BUFFER_HEIGHT][HIRES_BUFFER_WIDTH] ALIGNED(64);
+    struct {
+        u16 framebuffer[SCREEN_HEIGHT][SCREEN_WIDTH] ALIGNED(64);
+        u8 skyboxBuffer[0x5A360] ALIGNED(16);
+    };
+} BufferLow;
+
+extern BufferLow gLoBuffer;
+
+
+extern u64 gGfxSPTaskYieldBuffer[OS_YIELD_DATA_SIZE / sizeof(u64)];
+extern STACK(gGfxSPTaskStack, SP_DRAM_STACK_SIZE8);
+extern GfxPool gGfxPools[2];
+extern u8 gAudioHeap[0x138000];
+
+
+#ifdef LINUX
+/* DC: the PVR renderer draws straight to the Dreamcast framebuffer, so the N64 colour,
+   depth, work and RSP output buffers are never written. Only the Pictograph Box photo
+   is real CPU data here; everything else is aliased onto gLoBuffer (see sys_cfb.c,
+   graph.c, z_play.c). Saves about 0.9 MB. */
+typedef struct {
+    u8 pictoPhotoI8[PICTO_PHOTO_SIZE] ALIGNED(64);
+} BufferHigh;
+#else
+typedef union {
+    u16 framebufferHiRes[HIRES_BUFFER_HEIGHT][HIRES_BUFFER_WIDTH] ALIGNED(64);
+    struct {
+        u8 pictoPhotoI8[PICTO_PHOTO_SIZE] ALIGNED(64);
+        u8 D_80784600[0x56200] ALIGNED(64);
+        u16 framebuffer[SCREEN_HEIGHT][SCREEN_WIDTH] ALIGNED(64);
+    };
+} BufferHigh;
+#endif
+
+extern BufferHigh gHiBuffer;
+
+#ifndef FRAMEBUFFERS_START_ADDR
+/**
+ * The `framebuffers` segment is located at a fixed location in RAM and has a
+ * fixed size.
+ * Those framebuffers are placed at the end of the RAM space.
+ * This address is calculated by doing `0x80800000 - (size of framebuffers)`,
+ * where 0x80800000 is the end of the Expansion Pak address range.
+ * In the vanilla game this value expands to `0x80780000`.
+ *
+ * Since the start of the `framebuffers` segment is the end of the not-fixed
+ * available RAM, then the `system_heap` covers all the remaining RAM that is
+ * not used by the non-relocatable code/data (i.e. `boot`, `code`, and other
+ * buffers) up to the start of the `framebuffers` segmemt.
+ * @see `Main`
+ */
+#define FRAMEBUFFERS_START_ADDR (PHYS_TO_K0(0x800000) - sizeof(BufferHigh))
+
+#ifndef LINUX /* DC: buffers are ordinary allocations, not fixed N64 addresses */
+/* IDO's static_assert stand-in names a typedef after __LINE__: keep this off the lines
+   include/sfx.h uses for its own (63-69), or a file including both fails to build for
+   the N64 (the comparison test ROMs). The Dreamcast changes above moved
+   it there; these lines move it past them again.
+*/
+static_assert(FRAMEBUFFERS_START_ADDR == 0x80780000, "The expected address of gHiBuffer shifted. Please update said address in buffers.h and in the spec file.");
+#endif
+#endif
+
+
+#endif
