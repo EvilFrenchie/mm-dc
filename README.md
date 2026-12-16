@@ -28,7 +28,6 @@ American retail cartridge is supported:
 | | |
 |---|---|
 | Title | The Legend of Zelda: Majora's Mask (USA) |
-| Game code | NZSE |
 | Size | 32 MiB (33,554,432 bytes) |
 | MD5 (.z64, as dumped) | `2a0a8acb61538235bc1094d297fb6556` |
 | SHA-1 (.z64, as dumped) | `d6133ace5afaa0882cf214cf88daba39e266c078` |

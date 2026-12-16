@@ -18,7 +18,7 @@ export PATH=/opt/homebrew/bin:$PATH CPATH=/opt/homebrew/include${CPATH:+:$CPATH}
 
 # Host tools (ZAPD, fado, buildtools, audio): cheap no-ops when already built.
 MAKE=${MAKE:-$(command -v gmake || command -v make)}  # GNU make: gmake on macOS, make on Linux
-for d in ZAPD fado buildtools audio; do "$MAKE" -s -C tools/$d -j"$J"; done
+for d in ZAPD buildtools audio; do "$MAKE" -s -C tools/$d -j"$J"; done
 
 $PY tools/decompress_baserom.py -v $V
 $PY tools/extract_baserom.py baseroms/$V/baserom-decompressed.z64 $EX/baserom -v $V
