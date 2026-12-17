@@ -79,26 +79,24 @@ static volatile u64 sDiscLastReadMs = 0; /* last game read (keep-alive reads exc
 static volatile u64 sDiscLastAnyMs = 0;  /* last read of any kind */
 static volatile u32 sDiscLastSector = 0; /* where the last game read started */
 
-/* A sector read the drive fails (a CD-R it struggles with: 5-6 s reads seen on hardware) is
-   retried a few times, re-initialising the drive before the last try, instead of falling back
-   to stdio at once (which reads the same sectors). -DDC_TEST_READFAIL=N fails every Nth
-   read's first try, to exercise this in Flycast. */
+/* One attempt per read. A retry loop (sleeps, then a drive reset before the last try) was
+   added for the freeze on closing the pause menu, which turned out to be the libultra thread
+   queue (src/libultra/os/thread.c); on a CD-R the drive struggles with it only stretched each
+   bad read into seconds. A failed read falls back to stdio, which reads the same sectors. */
+/* Disc read error counts since boot, on the stall and crash screens and the pause debug block
+   (DcDisc_ErrLine): F sector reads the drive failed, S stdio reads (the fallback for a failed
+   sector read, or a file outside the sector index), H short stdio reads left zero-filled. */
+volatile u32 gDcDiscFail, gDcDiscStdio, gDcDiscShort;
+void DcDisc_ErrLine(char* buf, int n) {
+    snprintf(buf, n, "DISC F%u S%u H%u", (unsigned)gDcDiscFail, (unsigned)gDcDiscStdio, (unsigned)gDcDiscShort);
+}
 static int DcDisc_ReadSectors(void* dst, u32 sector, u32 count) {
-    int ok = -1;
-    for (int t = 0; t < 4 && ok != 0; t++) {
-        if (t > 0) {
-            printf("DCDISC: sector %u x%u read failed, retry %d\n", (unsigned)sector, (unsigned)count, t);
-            if (t == 3) cdrom_reinit();
-            thd_sleep(20 * t);
-        }
-        ok = (cdrom_read_sectors_ex(dst, sector, count, true) == ERR_OK) ? 0 : -1;
-#ifdef DC_TEST_READFAIL
-        {
-            static u32 sSecReadN;
-            if (t == 0 && (++sSecReadN % DC_TEST_READFAIL) == 0) ok = -1;
-        }
+    int ok = (cdrom_read_sectors_ex(dst, sector, count, true) == ERR_OK) ? 0 : -1;
+
+    if (ok != 0) gDcDiscFail++;
+#ifdef DC_TEST_DISC_DELAY_MS
+    thd_sleep(DC_TEST_DISC_DELAY_MS); /* test: a slow drive (a struggling CD-R) */
 #endif
-    }
 #ifdef DC_HITCH_LOG
     extern u32 gDcHitchDiscCmds;
     gDcHitchDiscCmds++;
@@ -1401,38 +1399,22 @@ volatile const char* gDcDiagDiscName;
 volatile u64 gDcDiagDiscT0;
 #endif
 static s32 DmaMgr_ReadFromDiscImpl(const VromEntry* seg, uintptr_t offset, void* ram, size_t size);
-/* Read with retries. On a CD-R the drive struggles with (5-6 s reads on hardware), a read can
-   come back short; the loaders treated that as success, so half-garbage objects (Object_LoadAll
-   when the pause menu closes) went to the renderer, and the file cache kept a bad copy. Retries
-   reopen the file after a short pause; the remainder is zero-filled if every try fails. */
-#define DC_READ_TRIES 6
+/* One read. A short read (a CD-R the drive struggles with) is zero-filled and reported
+   instead of passed off as complete, and the file cache never keeps it. (Retries with
+   sleeps were tried and dropped: they only made a bad disc slower.) */
 static size_t dc_read_retry(FILE** fp, const char* path, long off, void* dst, size_t n) {
     size_t got = 0;
-    for (int t = 0; t < DC_READ_TRIES; t++) {
-        if (*fp == NULL) {
-            *fp = fopen(path, "rb");
-            if (*fp == NULL) {
-                thd_sleep(50);
-                continue;
-            }
-        }
+
+    gDcDiscStdio++;
+    if (*fp == NULL) {
+        *fp = fopen(path, "rb");
+    }
+    if (*fp != NULL) {
         fseek(*fp, off, SEEK_SET);
         got = fread(dst, 1, n, *fp);
-#ifdef DC_TEST_READFAIL /* test: every Nth read comes back half short on its first try */
-        {
-            static u32 sReadN;
-            if (t == 0 && n > 1 && (++sReadN % DC_TEST_READFAIL) == 0) got = n / 2;
-        }
-#endif
-        if (got == n) {
-            return got;
-        }
-        printf("DMA RETRY %d: %s off 0x%lX got %u of %u\n", t + 1, path, off, (unsigned)got, (unsigned)n);
-        fclose(*fp);
-        *fp = NULL;
-        thd_sleep(50 * (t + 1));
     }
     if (got < n) {
+        gDcDiscShort++;
         memset((u8*)dst + got, 0, n - got);
     }
     return got;
@@ -1983,16 +1965,21 @@ void DmaMgr_WaitBackgroundIdle(void) {
 }
 
 /* A synchronous load must not race a background load still in flight: the worker could
-   land an older file on top of it (an object slot reused before its load finished). Sync
-   loads are rare outside scene setup, so waiting costs nothing in play. */
-static void DmaMgr_WaitBackgroundWrites(void) {
+   land an older file on top of it (an object slot reused before its load finished). Every
+   sync load waits for the whole queue. (Waiting only for overlapping loads was tried
+   2026-12-16 to stop area-change freezes on a slow CD-R; on hardware it crashed scene setup
+   right after Start, a scene file read while background loads were still landing. It is
+   reverted until that is understood.) */
+static void DmaMgr_WaitBackgroundWrites(const void* ram, size_t size) {
+    (void)ram;
+    (void)size;
     while (sBgStarted > 0 && sBgDone != sBgQueued && thd_get_current() != NULL) {
         thd_sleep(1);
     }
 }
 
 s32 DmaMgr_RequestSync(void* ram, uintptr_t vrom, size_t size) {
-    DmaMgr_WaitBackgroundWrites();
+    DmaMgr_WaitBackgroundWrites(ram, size);
     return DmaMgr_DmaRomToRam(vrom, ram, size);
 }
 
@@ -2001,7 +1988,7 @@ s32 DmaMgr_RequestAsync(DmaRequest* req, void* ram, uintptr_t vrom, size_t size,
                         UNK_TYPE unk, OSMesgQueue* queue, void* msg) {
     s32 ret;
 
-    DmaMgr_WaitBackgroundWrites();
+    DmaMgr_WaitBackgroundWrites(ram, size);
     ret = DmaMgr_DmaRomToRam(vrom, ram, size);
     
     // Mark that DMA was started (PC does it synchronously)

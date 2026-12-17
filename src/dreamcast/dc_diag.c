@@ -164,6 +164,11 @@ static void diag_exception(irq_t code, irq_context_t* ctx, void* data) {
              (unsigned)ctx->r[6], (unsigned)ctx->r[7]);
     snprintf(lines[n++], 64, "r14 %08X  r15 %08X  frames %u", (unsigned)ctx->r[14], (unsigned)ctx->r[15],
              (unsigned)sFrames);
+    {
+        extern void DcDisc_ErrLine(char* buf, int n);
+
+        DcDisc_ErrLine(lines[n++], 64); /* disc read errors since boot */
+    }
     nr = stack_returns(ctx->r[15], ret, 6);
     snprintf(lines[n++], 64, "stack:");
     for (int i = 0; i < nr; i += 3) {
@@ -248,6 +253,11 @@ static void* diag_watchdog(void* arg) {
                              (unsigned)(timer_ms_gettime64() - gDcDiagDiscT0));
                 else
                     snprintf(lines[n++], 64, "disc: idle");
+            }
+            {
+                extern void DcDisc_ErrLine(char* buf, int n);
+
+                DcDisc_ErrLine(lines[n++], 64);
             }
             snprintf(lines[n++], 64, "frames %u  up %us", (unsigned)sFrames,
                      (unsigned)(timer_ms_gettime64() / 1000));

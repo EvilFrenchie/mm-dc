@@ -1929,6 +1929,15 @@ static void Play_DcDebugInfo(PlayState* this) {
         GfxPrint_Printf(&printer, "HW IC%u DC%u FP%u RG%u BR%u IN%uK", gDcHwc[0] / 20000, gDcHwc[1] / 20000,
                         gDcHwc[2] / 20000, gDcHwc[3] / 20000, gDcHwc[4] / 20000, gDcHwc[5] / 1000);
     }
+    {
+        /* disc read errors since boot (src/linux/reimpl.c DcDisc_ErrLine) */
+        extern void DcDisc_ErrLine(char* buf, int n);
+        char dl[48];
+
+        DcDisc_ErrLine(dl, sizeof(dl));
+        GfxPrint_SetPos(&printer, 1, 15);
+        GfxPrint_Printf(&printer, "%s", dl);
+    }
 
     gfx = GfxPrint_Close(&printer);
     gSPEndDisplayList(gfx++);
