@@ -2175,6 +2175,114 @@ void Environment_DrawRainImpl(PlayState* play, View* view, GraphicsContext* gfxC
     pitch = 0x4000 - Math_Vec3f_Pitch(&gZeroVec3f, &spD4);
     yaw = Math_Vec3f_Yaw(&gZeroVec3f, &spD4) + 0x8000;
 
+#if defined(__DREAMCAST__) && !defined(DC_RAIN_PER_DROP) /* -DDC_RAIN_PER_DROP: the N64 way, for comparison */
+    /* DC: every drop (one triangle) and splash (two) went out as its own matrix + display list;
+       ~100 of those a frame cost the renderer ~3.4 ms in South Clock Town. Same shapes, same
+       random numbers in the same order, but transformed here into a few vertex loads under one
+       matrix (centred on the rain, 1/64-unit steps). */
+    if (precip != 0) {
+        /* gFallingRainDropDL's triangle and gEffShockwaveDL's quad (gameplay_keep) */
+        static const s16 sDropPos[3][3] = { { 0, 32, 0 }, { -1, 32, 0 }, { -1, -32, 0 } };
+        static const s16 sDropTc[3][2] = { { 256, -149 }, { 896, 491 }, { -384, 491 } };
+        static const s16 sSplashPos[4][2] = { { -31, 32 }, { 32, 32 }, { -31, -31 }, { 32, -31 } };
+        static const s16 sSplashTc[4][2] = { { 0, 0 }, { 2048, 0 }, { 0, 2048 }, { 2048, 2048 } };
+        static const Gfx sSplashSetupDL[] = {
+            gsDPPipeSync(),
+            gsDPSetCombineLERP(PRIMITIVE, ENVIRONMENT, TEXEL0, ENVIRONMENT, PRIMITIVE, 0, TEXEL0, 0, 0, 0, 0,
+                               COMBINED, 0, 0, 0, COMBINED),
+            gsDPSetRenderMode(G_RM_FOG_SHADE_A, G_RM_ZB_CLD_SURF2),
+            gsSPTexture(0xFFFF, 0xFFFF, 0, G_TX_RENDERTILE, G_ON),
+            gsDPLoadTextureBlock(gEffShockwaveTex, G_IM_FMT_I, G_IM_SIZ_8b, 64, 64, 0, G_TX_NOMIRROR | G_TX_WRAP,
+                                 G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOMASK, G_TX_NOLOD, G_TX_NOLOD),
+            gsSPEndDisplayList(),
+        };
+#define DC_RAIN_Q 64.0f
+        Vtx* vtx = GRAPH_ALLOC(gfxCtx, sizeof(Vtx) * 7 * precip); /* drops: 3 each, then splashes: 4 each */
+        Vtx* svtx = &vtx[3 * precip];
+        Vec3f src;
+        Vec3f dst;
+        s32 j;
+        s32 k;
+
+        for (i = 0; i < precip; i++) {
+            Vtx* v = &vtx[i * 3];
+
+            Matrix_Translate(((Rand_ZeroOne() - 0.7f) * 100.0f) + spF0, ((Rand_ZeroOne() - 0.7f) * 100.0f) + spEC,
+                             ((Rand_ZeroOne() - 0.7f) * 100.0f) + spE8, MTXMODE_NEW);
+            Matrix_RotateYS(yaw + (s16)(i << 5), MTXMODE_APPLY);
+            Matrix_RotateXS(pitch + (s16)(i << 5), MTXMODE_APPLY);
+            Matrix_Scale(0.3f, 1.0f, 0.3f, MTXMODE_APPLY);
+            for (j = 0; j < 3; j++) {
+                src.x = sDropPos[j][0];
+                src.y = sDropPos[j][1];
+                src.z = sDropPos[j][2];
+                Matrix_MultVec3f(&src, &dst);
+                v[j].v.ob[0] = (s16)((dst.x - spF0) * DC_RAIN_Q);
+                v[j].v.ob[1] = (s16)((dst.y - spEC) * DC_RAIN_Q);
+                v[j].v.ob[2] = (s16)((dst.z - spE8) * DC_RAIN_Q);
+                v[j].v.flag = 0;
+                v[j].v.tc[0] = sDropTc[j][0];
+                v[j].v.tc[1] = sDropTc[j][1];
+                v[j].v.cn[0] = 0;
+                v[j].v.cn[1] = 0;
+                v[j].v.cn[2] = 120;
+                v[j].v.cn[3] = 255;
+            }
+        }
+        gDPSetCombineMode(POLY_XLU_DISP++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
+        Matrix_Translate(spF0, spEC, spE8, MTXMODE_NEW);
+        Matrix_Scale(1.0f / DC_RAIN_Q, 1.0f / DC_RAIN_Q, 1.0f / DC_RAIN_Q, MTXMODE_APPLY);
+        MATRIX_FINALIZE_AND_LOAD(POLY_XLU_DISP++, gfxCtx);
+        for (i = 0; i < precip; i += 10) { /* 10 drops = 30 of the 32 vertex slots */
+            s32 n = MIN(10, precip - i);
+
+            gSPVertex(POLY_XLU_DISP++, &vtx[i * 3], n * 3, 0);
+            for (k = 0; k + 1 < n; k += 2) {
+                gSP2Triangles(POLY_XLU_DISP++, k * 3, k * 3 + 1, k * 3 + 2, 0, k * 3 + 3, k * 3 + 4, k * 3 + 5, 0);
+            }
+            if (k < n) {
+                gSP1Triangle(POLY_XLU_DISP++, k * 3, k * 3 + 1, k * 3 + 2, 0);
+            }
+        }
+
+        if (player->actor.floorHeight < view->eye.y) {
+            f32 y0 = player->actor.floorHeight + 2.0f;
+
+            Gfx_SetupDL25_Xlu(gfxCtx);
+            gDPSetEnvColor(POLY_XLU_DISP++, 255, 255, 255, 255);
+            gDPSetPrimColor(POLY_XLU_DISP++, 0, 0, 255, 255, 255, 100);
+            for (i = 0; i < precip; i++) {
+                Vtx* v = &svtx[i * 4];
+                f32 x = (Environment_RandCentered() * 220.0f);
+                f32 z = (Environment_RandCentered() * 220.0f);
+
+                scale = (Rand_ZeroOne() * 0.05f) + 0.05f;
+                for (j = 0; j < 4; j++) {
+                    v[j].v.ob[0] = (s16)((x + sSplashPos[j][0] * scale) * DC_RAIN_Q);
+                    v[j].v.ob[1] = 0;
+                    v[j].v.ob[2] = (s16)((z + sSplashPos[j][1] * scale) * DC_RAIN_Q);
+                    v[j].v.flag = 0;
+                    v[j].v.tc[0] = sSplashTc[j][0];
+                    v[j].v.tc[1] = sSplashTc[j][1];
+                    v[j].v.cn[0] = v[j].v.cn[1] = v[j].v.cn[2] = v[j].v.cn[3] = 255;
+                }
+            }
+            gSPDisplayList(POLY_XLU_DISP++, sSplashSetupDL);
+            Matrix_Translate(spE4, y0, spE0, MTXMODE_NEW);
+            Matrix_Scale(1.0f / DC_RAIN_Q, 1.0f / DC_RAIN_Q, 1.0f / DC_RAIN_Q, MTXMODE_APPLY);
+            MATRIX_FINALIZE_AND_LOAD(POLY_XLU_DISP++, gfxCtx);
+            for (i = 0; i < precip; i += 8) { /* 8 splashes = 32 vertices */
+                s32 n = MIN(8, precip - i);
+
+                gSPVertex(POLY_XLU_DISP++, &svtx[i * 4], n * 4, 0);
+                for (k = 0; k < n; k++) {
+                    gSP2Triangles(POLY_XLU_DISP++, k * 4, k * 4 + 1, k * 4 + 2, 0, k * 4 + 1, k * 4 + 3, k * 4 + 2, 0);
+                }
+            }
+        }
+#undef DC_RAIN_Q
+    }
+#else
     for (i = 0; i < precip; i++) {
         Matrix_Translate(((Rand_ZeroOne() - 0.7f) * 100.0f) + spF0, ((Rand_ZeroOne() - 0.7f) * 100.0f) + spEC,
                          ((Rand_ZeroOne() - 0.7f) * 100.0f) + spE8, MTXMODE_NEW);
@@ -2204,10 +2312,15 @@ void Environment_DrawRainImpl(PlayState* play, View* view, GraphicsContext* gfxC
         }
     }
 
+#endif
+
     CLOSE_DISPS(gfxCtx);
 }
 
 void Environment_DrawRain(PlayState* play, View* view, GraphicsContext* gfxCtx) {
+#ifdef DC_TEST_NO_RAIN_DRAW /* test: rain weather on, drops and splashes not drawn */
+    return;
+#endif
     if (!(GET_ACTIVE_CAM(play)->stateFlags & CAM_STATE_UNDERWATER) &&
         (play->envCtx.precipitation[PRECIP_SNOW_CUR] == 0)) {
         if (play->envCtx.precipitation[PRECIP_SOS_MAX] != 0) {

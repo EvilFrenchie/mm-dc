@@ -580,8 +580,12 @@ void EnTest4_HandleCutscene(EnTest4* this, PlayState* play) {
 }
 
 void EnTest4_UpdateWeatherClear(EnTest4* this, PlayState* play) {
+#ifdef DC_TEST_NO_RAIN /* test: day 2 without the rain, to measure what the weather costs */
+    if (0) {
+#else
     if ((CURRENT_DAY == 2) && (CURRENT_TIME >= CLOCK_TIME(7, 0)) && (CURRENT_TIME < CLOCK_TIME(17, 30)) &&
         (play->envCtx.precipitation[PRECIP_SNOW_CUR] == 0)) {
+#endif
         gWeatherMode = WEATHER_MODE_RAIN;
         Environment_PlayStormNatureAmbience(play);
         play->envCtx.lightningState = LIGHTNING_ON;
