@@ -169,6 +169,17 @@ static void diag_exception(irq_t code, irq_context_t* ctx, void* data) {
 
         DcDisc_ErrLine(lines[n++], 64); /* disc read errors since boot */
     }
+#ifdef DC_OVL_CHECK
+    {
+        extern void DcOvlCheck_Line(char* buf, int n, int i);
+
+        for (int i = 0; i < 5 && n < DIAG_LINES - 8; i++) {
+            DcOvlCheck_Line(lines[n], 64, i);
+            if (lines[n][0] == 0) break;
+            n++;
+        }
+    }
+#endif
     nr = stack_returns(ctx->r[15], ret, 6);
     snprintf(lines[n++], 64, "stack:");
     for (int i = 0; i < nr; i += 3) {
@@ -259,6 +270,17 @@ static void* diag_watchdog(void* arg) {
 
                 DcDisc_ErrLine(lines[n++], 64);
             }
+#ifdef DC_OVL_CHECK
+            {
+                extern void DcOvlCheck_Line(char* buf, int n, int i);
+
+                for (int i = 0; i < 5 && n < DIAG_LINES - 8; i++) {
+                    DcOvlCheck_Line(lines[n], 64, i);
+                    if (lines[n][0] == 0) break;
+                    n++;
+                }
+            }
+#endif
             snprintf(lines[n++], 64, "frames %u  up %us", (unsigned)sFrames,
                      (unsigned)(timer_ms_gettime64() / 1000));
             nr = stack_returns(c->r[15], ret, 9);

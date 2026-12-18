@@ -179,6 +179,11 @@ void ConsoleLogo_Main(GameState* thisx) {
 #ifdef DC_TEST_TIME
         gSaveContext.save.time = DC_TEST_TIME; /* e.g. 0x8000 = noon (CLOCK_TIME units) */
 #endif
+#ifdef DC_TEST_STRAY_FAIRIES
+        /* test: all 15 of one dungeon's stray fairies collected (0 Woodfall, 1 Snowhead, 2 Great Bay,
+           3 Stone Tower), so entering that Great Fairy's fountain plays the reunion cutscene */
+        gSaveContext.save.saveInfo.inventory.strayFairies[DC_TEST_STRAY_FAIRIES] = 15;
+#endif
 #ifdef DC_TEST_DAY
         /* e.g. 2 with DC_TEST_TIME=0x6AAA (10:00): Clock Town's day actor (En_Test4) starts the
            second day's rain */

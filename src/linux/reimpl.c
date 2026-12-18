@@ -90,6 +90,35 @@ volatile u32 gDcDiscFail, gDcDiscStdio, gDcDiscShort;
 void DcDisc_ErrLine(char* buf, int n) {
     snprintf(buf, n, "DISC F%u S%u H%u", (unsigned)gDcDiscFail, (unsigned)gDcDiscStdio, (unsigned)gDcDiscShort);
 }
+
+#ifdef DC_OVL_CHECK
+/* -DDC_OVL_CHECK (test discs): overlay statics that the game changed at runtime and that a fresh
+   N64 overlay load would have restored (pc_tools/dc_ovl_statics.py; the Bg_Breakwall crash). The
+   first few distinct ones are kept for the pause screen and the crash/stall screens. */
+static char sOvlDirty[4][40];
+static u32 sOvlDirtyN;
+void DcOvlCheck_Report(const char* file, const char* name) {
+    const char* b = strrchr(file, '/');
+    char line[40];
+    u32 i;
+
+    b = b ? b + 1 : file;
+    if (b[0] == 'z' && b[1] == '_') b += 2;
+    snprintf(line, sizeof(line), "%.*s:%s", (int)(strcspn(b, ".")), b, name);
+    printf("OVLDIRTY %s %s\n", file, name);
+    for (i = 0; i < sOvlDirtyN && i < 4; i++) {
+        if (strcmp(sOvlDirty[i], line) == 0) return;
+    }
+    if (sOvlDirtyN < 4) memcpy(sOvlDirty[sOvlDirtyN], line, sizeof(line));
+    sOvlDirtyN++;
+}
+/* line 0: the count; lines 1..4: the first distinct ones ("" when none) */
+void DcOvlCheck_Line(char* buf, int n, int i) {
+    if (i == 0) snprintf(buf, n, "OVLDIRTY %u", (unsigned)sOvlDirtyN);
+    else if (i <= 4 && (u32)(i - 1) < sOvlDirtyN) snprintf(buf, n, " %s", sOvlDirty[i - 1]);
+    else buf[0] = 0;
+}
+#endif
 static int DcDisc_ReadSectors(void* dst, u32 sector, u32 count) {
     int ok = (cdrom_read_sectors_ex(dst, sector, count, true) == ERR_OK) ? 0 : -1;
 

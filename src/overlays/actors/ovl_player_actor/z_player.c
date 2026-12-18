@@ -6401,6 +6401,11 @@ void func_808355D8(PlayState* play, Player* this, PlayerAnimationHeader* anim) {
     func_8082E1F0(this, NA_SE_IT_DEKUNUTS_FLOWER_CLOSE);
 }
 
+#ifdef DC_TEST_STAY
+#define DC_STAY_EXIT(x) ((void)(x), 0) /* test: profiling walks never take an exit */
+#else
+#define DC_STAY_EXIT(x) (x)
+#endif
 s32 Player_HandleExitsAndVoids(PlayState* play, Player* this, CollisionPoly* poly, s32 bgId) {
     s32 exitIndexPlusOne;
     FloorType floorType;
@@ -6412,7 +6417,7 @@ s32 Player_HandleExitsAndVoids(PlayState* play, Player* this, CollisionPoly* pol
         exitIndexPlusOne = 0;
 
         if (((poly != NULL) &&
-             (exitIndexPlusOne = SurfaceType_GetSceneExitIndex(&play->colCtx, poly, bgId),
+             (exitIndexPlusOne = DC_STAY_EXIT(SurfaceType_GetSceneExitIndex(&play->colCtx, poly, bgId)),
               (exitIndexPlusOne != 0)) &&
              (((play->sceneId != SCENE_GORONRACE) && (play->sceneId != SCENE_DEKU_KING)) || (exitIndexPlusOne < 3)) &&
              (((play->sceneId != SCENE_20SICHITAI) && (play->sceneId != SCENE_20SICHITAI2)) ||

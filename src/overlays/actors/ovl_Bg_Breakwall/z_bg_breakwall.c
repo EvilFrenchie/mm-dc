@@ -251,9 +251,11 @@ void func_808B76CC(BgBreakwall* this, PlayState* play) {
 
         Actor_SetObjectDependency(play, &this->dyna.actor);
 
+#if !defined(LINUX) || defined(DC_BREAKWALL_OLD)
         if (temp_s1->unk_0C != NULL) {
             temp_s1->unk_0C = Lib_SegmentedToVirtual(temp_s1->unk_0C);
         }
+#endif
 
         if (temp_s1->unk_10 != NULL) {
             DynaPolyActor_Init(&this->dyna, 0);
@@ -418,7 +420,48 @@ void BgBreakwall_Draw(Actor* thisx, PlayState* play) {
     OPEN_DISPS(play->state.gfxCtx);
 
     if (temp_s2->unk_0C != NULL) {
+#if defined(LINUX) && !defined(DC_BREAKWALL_OLD)
+        /* DC: resolve the material animation against this load of the object every draw. The
+           N64 converted it in place in this table once per overlay load (each load copies the
+           table fresh from ROM); here the table lives for the whole session, so the pointer
+           from the first visit to a scene stayed while the object was loaded elsewhere on the
+           next one, and AnimatedMat_Draw ran on stale memory (crash re-entering Termina Field
+           from the Astral Observatory, PC 41030105). -DDC_BREAKWALL_OLD: the old way. */
+        AnimatedMaterial* animMat = Lib_SegmentedToVirtual(temp_s2->unk_0C);
+
+#ifdef DC_BREAKWALL_TRACE
+        {
+            static AnimatedMaterial* sLast[16];
+            s32 type = BGBREAKWALL_GET_F(&this->dyna.actor);
+
+            if (sLast[type] != animMat) {
+                sLast[type] = animMat;
+                printf("BREAKWALL type %d animMat %p (table %p) seg6 %08X\n", (int)type, (void*)animMat,
+                       (void*)temp_s2->unk_0C, (unsigned)gSegments[6]);
+            }
+        }
+#endif
+        AnimatedMat_Draw(play, animMat);
+#else
+#ifdef DC_BREAKWALL_TRACE
+        {
+            static AnimatedMaterial* sLast[16];
+            s32 type = BGBREAKWALL_GET_F(&this->dyna.actor);
+
+            static uintptr_t sLastSeg[16];
+
+            if (sLast[type] != temp_s2->unk_0C || sLastSeg[type] != gSegments[6]) {
+                sLast[type] = temp_s2->unk_0C;
+                sLastSeg[type] = gSegments[6];
+                printf("BREAKWALL type %d animMat %p (table) seg6 %08X%s\n", (int)type, (void*)temp_s2->unk_0C,
+                       (unsigned)gSegments[6],
+                       ((uintptr_t)temp_s2->unk_0C < gSegments[6] ||
+                        (uintptr_t)temp_s2->unk_0C > gSegments[6] + 0x10000) ? "  STALE (outside the object)" : "");
+            }
+        }
+#endif
         AnimatedMat_Draw(play, temp_s2->unk_0C);
+#endif
     }
 
     if (temp_s2->unk_1C != NULL) {

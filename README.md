@@ -15,7 +15,10 @@ The Dreamcast platform layer started from
   C buttons. B is a second C-Left, so items you hold and aim, like the bow, work from a
   face button.
 * **Saves** go to the VMU as `MAJORA.SAV` (4 blocks).
-* **VMU screen:** hearts, rupees, magic, small keys, and the day and time.
+* **VMU screen:** hearts, rupees, magic, small keys, and the day and time, alternating with a
+  frame-time page and a location page.
+* **Bug reports:** the pause screen shows frame times, loads and memory, and a stall or crash
+  shows a blue or red report screen (also on the VMU). A photo of either helps.
 * **Graphics:** 640x480, drawn by the PowerVR, including the game's extra combiner and
   blender modes, motion blur and the pause-menu backdrop.
 
@@ -97,12 +100,12 @@ until power-off.
 
 | variable | default | effect |
 |---|---|---|
-| `DC_DEBUG_INFO` | `0` | frame-time and load readout on the pause screen and VMU, for bug reports; `1` turns it on |
+| `DC_DEBUG_INFO` | `1` | pause-screen readout, VMU debug pages and the stall/crash screens, for bug reports; `0` turns them off |
 | `DEBUG_FEATURES` | `0` | `1` builds the decomp's debug features |
 | `LTO` | `1` | `0` disables link-time optimisation |
 | `EXTRA_CFLAGS` | | extra defines, e.g. the `DC_*` test and trace switches in `src/dreamcast/` |
 
-Example: `make -f Makefile.dc DC_DEBUG_INFO=1 cdi-ode`.
+Example: `make -f Makefile.dc DC_DEBUG_INFO=0 cdi-ode`.
 
 ## Layout
 

@@ -1938,6 +1938,30 @@ static void Play_DcDebugInfo(PlayState* this) {
         GfxPrint_SetPos(&printer, 1, 15);
         GfxPrint_Printf(&printer, "%s", dl);
     }
+    {
+        /* PVR out-of-memory / overflow interrupts since boot, largest vertex buffer (main.c) */
+        extern void DcPvrErr_Line(char* buf, int n);
+        char pl[48];
+
+        DcPvrErr_Line(pl, sizeof(pl));
+        GfxPrint_SetPos(&printer, 1, 16);
+        GfxPrint_Printf(&printer, "%s", pl);
+    }
+#ifdef DC_OVL_CHECK
+    {
+        /* overlay statics changed at runtime that an N64 reload would have restored */
+        extern void DcOvlCheck_Line(char* buf, int n, int i);
+        char ol[40];
+        s32 i;
+
+        for (i = 0; i < 5; i++) {
+            DcOvlCheck_Line(ol, sizeof(ol), i);
+            if (ol[0] == 0) break;
+            GfxPrint_SetPos(&printer, 1, 17 + i);
+            GfxPrint_Printf(&printer, "%s", ol);
+        }
+    }
+#endif
 
     gfx = GfxPrint_Close(&printer);
     gSPEndDisplayList(gfx++);
@@ -1953,6 +1977,9 @@ void Play_Main(GameState* thisx) {
     PlayState* this = (PlayState*)thisx;
 #ifdef DC_TEST_FREEZE_AT
     gDcTestPlayFrames++;
+#endif
+#ifdef DC_TEST_NODIE /* test: profiling walks through dungeons and boss fights keep full health */
+    gSaveContext.save.saveInfo.playerData.health = gSaveContext.save.saveInfo.playerData.healthCapacity;
 #endif
 #ifdef DC_TEST_MINIGAME_AT
     /* comparison runs: start the minigame countdown (3, 2, 1, GO) at this play frame */

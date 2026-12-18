@@ -28,10 +28,22 @@
 #endif
 int gDcEnableAudio = DC_ENABLE_AUDIO;
 
+/* The renderer state its per-vertex and per-triangle code reads, gathered into one block of
+   cache lines (section .data.dchot) instead of ~35 lines spread over 4 MB: the display lists,
+   vertices and textures streaming through the 16 KB direct-mapped data cache kept evicting
+   them (emit_triangle_fast took 29% of Clock Town's data-cache misses). -DDC_NO_HOT: as before. */
+#ifndef DC_NO_HOT
+#define DC_HOT __attribute__((section(".data.dchot")))
+#else
+#define DC_HOT
+#endif
+#ifdef DC_ZERO_TRACE
+u32 gDcZeroTris, gDcZeroDl;
+#endif
 int fog_dirty = 0;
 float gl_fog_start;
 float gl_fog_end;
-float max_z = 0.0f;
+DC_HOT float max_z = 0.0f;
 void Main(void* arg);
 void __osTimerServicesInit(void);
 static int sDmgFlash = 0;
@@ -98,13 +110,13 @@ static float sFps = 0.0f;
 static int sAlphaTestEnabled = 0;
 static u32 sTlutChecksum = 0;
 static int sTlutDirty = 1;
-static int sDepthTestEnabled = 1;
+static DC_HOT int sDepthTestEnabled = 1;
 static int sDepthWriteEnabled = 1;
 static float sFillColor[4] = { 0, 0, 0, 1 };
 static float sFogColor[4] = { 0, 0, 0, 1 };
 static float sFogColor2[4] = { 0, 0, 0, 1 };
 static float sBlendColor[4] = { 0, 0, 0, 1 };
-static int16_t sFogMul;
+static DC_HOT int16_t sFogMul;
 static int16_t sFogOfs;
 static u8 sFogChanged;
 static u8 sFogColChanged;
@@ -113,7 +125,7 @@ static u8 sFogColChanged;
    Link's i-frame damage flash, Gfx_SetFog2 red) loses to the scene's. While the
    flag is set, the per-vertex fog factor is baked into the vertex color toward
    the captured color instead of routed through the global register. */
-static u8 sDamageFlash = 0;
+static DC_HOT u8 sDamageFlash = 0;
 static u8 sDamageCapture = 0;
 static u8 sDamageR = 255, sDamageG = 0, sDamageB = 0;
 /* DIAG: per-frame min/max fog factor across lit vertices (near vs far) */
@@ -133,10 +145,10 @@ static u8 sDrawingSkybox = 0;
 #endif
 /* CLIP_GUARD: guard band, in viewport half-extents: MM's gsSPClipRatio(FRUSTRATIO_2) */
 
-static float sViewportScaleX = 160.0f;
-static float sViewportScaleY = 120.0f;
-static float sViewportTransX = 160.0f;
-static float sViewportTransY = 120.0f;
+static DC_HOT float sViewportScaleX = 160.0f;
+static DC_HOT float sViewportScaleY = 120.0f;
+static DC_HOT float sViewportTransX = 160.0f;
+static DC_HOT float sViewportTransY = 120.0f;
 
 static float sPolygonOffsetBias = 0.0f;
 
@@ -283,6 +295,36 @@ static void flip_log_report(void) {
         for (int i = 0; i < 8; i++) sFlipHist[i] = 0;
         sFlipN = 0;
     }
+}
+#endif
+#ifdef DC_DEBUG_INFO
+volatile u32 gDcPvrErr[5]; /* ISP out of memory, OPB out of memory, TA input error, TA overflow, strip halt */
+static void pvr_err_irq(uint32_t code, void* data) {
+    (void)data;
+    switch (code) {
+        case ASIC_EVT_PVR_ISP_OUTOFMEM: gDcPvrErr[0]++; break;
+        case ASIC_EVT_PVR_OPB_OUTOFMEM: gDcPvrErr[1]++; break;
+        case ASIC_EVT_PVR_TA_INPUT_ERR: gDcPvrErr[2]++; break;
+        case ASIC_EVT_PVR_TA_INPUT_OVERFLOW: gDcPvrErr[3]++; break;
+        default: gDcPvrErr[4]++; break;
+    }
+}
+void DcPvrErr_Hook(void) {
+    static const uint32_t ev[] = { ASIC_EVT_PVR_ISP_OUTOFMEM, ASIC_EVT_PVR_OPB_OUTOFMEM, ASIC_EVT_PVR_TA_INPUT_ERR,
+                                   ASIC_EVT_PVR_TA_INPUT_OVERFLOW, ASIC_EVT_PVR_STRIP_HALT };
+    for (int i = 0; i < 5; i++) {
+        asic_evt_set_handler(ev[i], pvr_err_irq, NULL);
+        asic_evt_enable(ev[i], ASIC_IRQ_DEFAULT);
+    }
+}
+/* "PVR ISP0 OPB0 TA0/0 SH0 VB123K": error counts since boot, largest vertex buffer use (of 1 MB) */
+void DcPvrErr_Line(char* buf, int n) {
+    pvr_stats_t st;
+    unsigned vb = 0;
+
+    if (pvr_get_stats(&st) == 0) vb = (unsigned)(st.vtx_buffer_used_max / 1024);
+    snprintf(buf, n, "PVR ISP%u OPB%u TA%u/%u SH%u VB%uK", (unsigned)gDcPvrErr[0], (unsigned)gDcPvrErr[1],
+             (unsigned)gDcPvrErr[2], (unsigned)gDcPvrErr[3], (unsigned)gDcPvrErr[4], vb);
 }
 #endif
 static void OnVBlank(uint32_t code, void* data) {
@@ -500,7 +542,7 @@ typedef struct __attribute__((packed, aligned(4))) dc_fast_t {
 } dc_fast_t;
 
 // Geometry mode flags
-static u32 sGeometryMode = 0;
+static DC_HOT u32 sGeometryMode = 0;
 static u8 sGeometryDirty = 0;
 #define G_LIGHTING 0x00020000
 #define G_TEXTURE_GEN 0x00040000
@@ -584,7 +626,7 @@ static LoadedVertex __attribute__((aligned(32))) sVertexBuffer[UCODE_MAX_VERTS];
    modifiers). A vertex is shared by several triangles; this skips recomputing it. */
 typedef struct { u32 key, argb, oargb; float u, v; } EmitVtxCache;
 static EmitVtxCache sEVC[UCODE_MAX_VERTS];
-static u32 sEmitVer = 1;
+static DC_HOT u32 sEmitVer = 1;
 u32 gDcEvcHit, gDcEvcMiss;
 /* emit_triangle_fast's per-triangle setup (everything that depends on the draw state, not on
    the triangle). It ran for every triangle, about a fifth of the time spent emitting in
@@ -592,7 +634,7 @@ u32 gDcEvcHit, gDcEvcMiss;
    other than a triangle or vertex load comes in. Cleared when a geometry command does not
    directly follow another (GEO_CHAIN in walk_dl_body), by the emit-cache rebuild, by the
    header resolve, and at frame start. -DDC_NO_TRI_SETUP rebuilds it for every triangle. */
-static u8 sTriSetupOk;
+static DC_HOT u8 sTriSetupOk;
 /* A blended draw whose final alpha is identically 0 adds nothing to the screen: push_triangle
    drops its triangles before any texture work (tri_draw_invisible). The opening's Majora's
    Mask stays in the display list, faded out by PRIM alpha 0, through the whole Clock Town and
@@ -606,7 +648,7 @@ static shz_vec4_t __attribute__((aligned(32))) sLightInten[UCODE_MAX_VERTS];
    the unclamped batch-1 RGB accumulator we add batch-2 onto before clamping once. */
 static shz_vec4_t __attribute__((aligned(32))) sLightInten2[UCODE_MAX_VERTS];
 static float __attribute__((aligned(32))) sLightAccum[UCODE_MAX_VERTS][3];
-static uint8_t __attribute__((aligned(32))) sVertexClipCodes[UCODE_MAX_VERTS];
+static DC_HOT uint8_t __attribute__((aligned(32))) sVertexClipCodes[UCODE_MAX_VERTS];
 /* near-clip scratch — file-level statics (push_triangle is not reentrant) */
 static LoadedVertex sClipSpare[16];
 static LoadedVertex* sClipOutv[16];
@@ -634,7 +676,7 @@ static u32 sCurTexWidth = 0;
 static u32 sCurTexFmt = 0;
 static u32 sCurTexSiz = 0;
 
-static u8 sDoAdd = 0;
+static DC_HOT u8 sDoAdd = 0;
 /* Cycle 1 adds SHADE after the texture, (COMBINED) * PRIMITIVE + SHADE: Snowhead Temple's
    frosted ice hands (Z2_HAKUGIN room 0, DL_003680), the moon ending. The vertex colour
    multiplies the texture on the PVR, so the added shade darkened with it (grey-green hands
@@ -647,7 +689,7 @@ float sPrimColor[4] = { 1, 1, 1, 1 };
 static float sEnvColor[4] = { 1, 1, 1, 1 };
 static float sPrimLodFrac = 0.0f;  // from gDPSetPrimColor lodfrac parameter
 
-static struct {
+static DC_HOT struct {
     int a0, b0, c0, d0;
     int a1, b1, c1, d1;
     int aa0, ab0, ac0, ad0;  /* alpha mux values (separate from color) */
@@ -692,6 +734,23 @@ static void tmem_record_load(int tile) {
     m->valid = 1;
 }
 
+/* The clamp the PVR should use on one axis. The RDP clamps at the tile's edge and wraps at the
+   mask inside it, so a clamp tile wider than its mask period repeats the texture until that
+   edge: the full moon's far side (gMoonDL) sets a CLAMP 128-texel tile over a 64-texel mask,
+   and the PVR clamping at the decoded 64 texels smeared the edge texels over a third of the
+   moon. The decode already keeps one period (handle_settilesize); the header must repeat it.
+   -DDC_TILE_RAW_CLAMP: the old way. */
+static inline u32 tile_eff_cm(u32 cm, u32 mask, u32 ul, u32 lr) {
+#ifndef DC_TILE_RAW_CLAMP
+    if ((cm & G_TX_CLAMP) && mask > 0 && mask < 11) {
+        int w = (((int)lr - (int)ul) >> 2) + 1;
+
+        if ((1 << mask) < w) cm &= ~(u32)G_TX_CLAMP;
+    }
+#endif
+    return cm;
+}
+
 /* Texels per TMEM row for a tile's `line` (64-bit words per row). 32-bit textures
    are split across the TMEM halves, so their line counts 2 bytes per texel. */
 static inline int tile_line_texels(u32 line, u32 siz) {
@@ -705,10 +764,10 @@ static inline int tile_line_texels(u32 line, u32 siz) {
 static TextureCacheEntry* sCurrentboundTexture = NULL;
 static int sCurrentTexWidth = 1;
 static int sCurrentTexHeight = 1;
-static float sCurrentUls = 0;
+static DC_HOT float sCurrentUls = 0;
 static float sCurrentUlt = 0;
-static int sEmitCacheDirty = 1;   /* emit-invariant cache (see emit_cache_rebuild) */
-static int sCombCacheDirty = 1;   /* combiner part of that cache: combine mode, prim/env colour */
+static DC_HOT int sEmitCacheDirty = 1;   /* emit-invariant cache (see emit_cache_rebuild) */
+static DC_HOT int sCombCacheDirty = 1;   /* combiner part of that cache: combine mode, prim/env colour */
 static u32 sCcVer = 1;
 /* Recoloured textures: for combiners that blend two constant colours by the texture,
    (A - B) * TEX + B with A, B = prim/env, the blend is baked into a copy of the texture
@@ -717,7 +776,7 @@ static u32 sCcVer = 1;
    (sDoAdd) clamped channels where A < B: Tael came out red instead of purple, and the
    opening area's walls collapsed to flat env green. sTexRecolor is the active key (0 =
    none); it is part of the texture cache key. */
-static u32 sTexRecolor;
+static DC_HOT u32 sTexRecolor;
 /* How the recoloured texture is used (recolor_key_now): 1 = cycle 0's colour is baked in
    (the vertex colour is cycle 1 with COMBINED = 1), 2 = the final colour is baked in
    (vertex colour white), 3 = the colour never reads the texture, so its RGB is baked to
@@ -755,7 +814,7 @@ static int sBlendingEnabled = 1;
 static int sTlutType = 0;
 static u16 __attribute__((aligned(32))) sTLUT[256];
 static int sTlutFromNativeMemory = 0;
-static float sCurrentTexUScale = 1.0f;
+static DC_HOT float sCurrentTexUScale = 1.0f;
 static float sCurrentTexVScale = 1.0f;
 
 static inline u32 tex_hash(u32 addr, u32 width, u32 height) {
@@ -829,7 +888,7 @@ void gfx_texture_cache_invalidate_range(void* addr, size_t size) {
     }
 }
 
-static float s2DDepth = 200.0f;//0.000001f;
+static DC_HOT float s2DDepth = 200.0f;//0.000001f;
 #define OVERLAY_Z_START 200.0f
 //0.000001f
 #define OVERLAY_Z_STEP  0.01f
@@ -842,9 +901,9 @@ static pvr_poly_hdr_t __attribute__((aligned(32))) sPvrHdrNoDepthCol;  /* 2D unt
 static TexHandle sPvrHdrTexId = 0;
 static int sPvrColDirty = 1;
 static int sPvrTexDirty = 1;
-pvr_dr_state_t sDrState;
-int sPvrCurrentList = PVR_LIST_OP_POLY;
-u32 sPvrFrameBytes = 0;
+DC_HOT pvr_dr_state_t sDrState;
+DC_HOT int sPvrCurrentList = PVR_LIST_OP_POLY;
+DC_HOT u32 sPvrFrameBytes = 0;
 /* EXPERIMENT: start of the POLY_XLU display-list buffer, set by graph.c each
    frame. walk_dl forces the OP->TR switch when a branch targets it, so the
    opaque/translucent split is driven by the game's own DL buffers instead of
@@ -875,7 +934,7 @@ static u8 sPauseBackdropDim = 255; /* backdrop brightness 0..255; set by 'PD'+le
 /* Nearest 3D depth (largest 1/w) emitted so far THIS frame; reset per frame.
    A translucent fill deferred out of the OPA phase is placed just in front of
    it (see handle_fillrect). */
-static float sFrameMaxZ = 0.0f;
+static DC_HOT float sFrameMaxZ = 0.0f;
 /* Depth for blended, non-z-tested geometry drawn during the OPA phase (the skybox in
    fog/night scenes, e.g. the Lost Woods intro). It is deferred to the TR list, which the
    PVR draws after all OP geometry, so at its own 1/w it covered the whole world. On the
@@ -913,7 +972,7 @@ int gDcMotionBlurNoSave; /* test only (DC_TEST_MBLUR): blend without saving */
 static pvr_ptr_t sMbTex[2];
 static int sMbCur, sMbPrevValid, sMbThisFrame, sMbSplitDone, sMbAlpha;
 static void motion_blur_split(void);
-static float sSkyZ = SKY_Z_START;
+static DC_HOT float sSkyZ = SKY_Z_START;
 static u8 sPauseMenuNear = 0;
 static u8 sPauseUINear = 0;
 #define PAUSE_MENU_ZSCALE 256.0f
@@ -945,8 +1004,14 @@ static u8 sMenuContent = 0;
 #define MENU_CONTENT_ZOFF 0.75f /* page-local units toward the camera */
 static u32 sDbgFastEmit = 0, sDbgClipEmit = 0;
 static u32 sDbgVtxIn = 0;     /* vertices transformed by handle_vtx */
-static u32 sDbgEmits = 0;     /* emit_triangle_fast calls (after the affine-shade split) */
-static u32 sDbgTriIn = 0;   /* triangles entering push_triangle (pre-cull) */
+static DC_HOT u32 sDbgEmits = 0;     /* emit_triangle_fast calls (after the affine-shade split) */
+static DC_HOT u32 sDbgTriIn = 0;   /* triangles entering push_triangle (pre-cull) */
+/* Per-triangle counters only the profiler, the debug overlay and the boot trace read. */
+#if defined(DC_PROFILE) || defined(DC_DEBUG_INFO) || defined(DC_BOOT_TRACE)
+#define DBG_TRICOUNT(x) (x)
+#else
+#define DBG_TRICOUNT(x) ((void)0)
+#endif
 #ifdef DC_PROFILE
 static int sProfInRoom;
 static u32 sProfRoomCmd[256]; /* commands inside room meshes, by opcode */
@@ -973,15 +1038,15 @@ static inline int prof_in_pool(const void* p) {
 #endif
 static u32 sDbgPolyOP = 0, sDbgPolyTR = 0, sDbgPolyPT = 0;
 static int sPvrOnTrList = 0;   /* 1 = already switched to TR list this frame */
-static int sIsOrtho = 0;      /* 1 = projection is orthographic (overlay/2D) */
+static DC_HOT int sIsOrtho = 0;      /* 1 = projection is orthographic (overlay/2D) */
 static int sPvrOnPtList = 0;   /* 1 = already switched to PT list this frame */
-static int sPvrNeedHeader = 1; /* 1 = must submit header before next vertices */
+static DC_HOT int sPvrNeedHeader = 1; /* 1 = must submit header before next vertices */
 static int sPvrScisX1 = 0, sPvrScisY1 = 0, sPvrScisX2 = DC_FB_W, sPvrScisY2 = DC_FB_H;
 /* Scissor smaller than the screen. The PVR's user clip works in 32-pixel tiles, so on top
    of it 2D (ortho) triangles that cross a scissor edge are clipped in software and
    rectangles are trimmed, as the RDP does per pixel (the three-day clock's sun and moon
    are cut at the ends of the arc). World geometry keeps the tile clip only. */
-static int sScisActive = 0;
+static DC_HOT int sScisActive = 0;
 
 /* ---- Multi-texture pass 2 buffering ----
    When the combiner references TEXEL1 (e.g. ground detail blend), we render
@@ -1017,7 +1082,7 @@ static MtxVert  sMultiTexVerts[MAX_MTX_VERTS];
 static MtxBatch sMultiTexBatches[MAX_MTX_BATCHES];
 static int sMultiTexVertCount  = 0;
 static int sMultiTexBatchCount = 0;
-static int sMultiTexEnabled    = 0;  /* set by parse_combiner */
+static DC_HOT int sMultiTexEnabled    = 0;  /* set by parse_combiner */
 
 /* Texture substitution values for combiner evaluation.
    Default 1.0 = "texture present, PVR handles sampling via MODULATEALPHA".
@@ -1042,7 +1107,7 @@ static MtxVert  sPtVerts[MAX_PT_VERTS];
 static PtBatch  sPtBatches[MAX_PT_BATCHES];
 static int sPtVertCount   = 0;
 static int sPtBatchCount  = 0;
-static int sPtBuffering   = 0;  /* 1 = currently buffering for PT instead of submitting */
+static DC_HOT int sPtBuffering   = 0;  /* 1 = currently buffering for PT instead of submitting */
 
 /* ---- Translucent (TR) deferred buffer ----
    Blended geometry is buffered here during the frame and flushed onto
@@ -1075,7 +1140,7 @@ static inline void defer_apply_cut(int* start, int* count, int cut) {
     if (end <= cut) { *count = 0; return; }
     if (*start < cut) { *count = end - cut; *start = cut; }
 }
-static int sTrBuffering    = 0;  /* 1 = buffering blended geometry for deferred TR */
+static DC_HOT int sTrBuffering    = 0;  /* 1 = buffering blended geometry for deferred TR */
 
 /* ---- Lens of Truth state (see the lens block before draw_texrect) ----
    The mask texrect arms the circle; 'BLND'/'LNS1'..'LNS0' DL sentinels
@@ -1350,7 +1415,7 @@ static inline u32 pvr_tex_fmt_for(u32 fmt, u32 siz) {
    everything re-bakes -- naive per-frame rebake if the alpha ramps (sepia
    cutscene cmd); optimize later if it's too slow. */
 static u32 sVisMonoWant = 0;   /* 0xAARRGGBB prim (A = blend alpha); 0 = off */
-static u32 sVisMonoCur = 0;    /* currently baked into textures/colors */
+static DC_HOT u32 sVisMonoCur = 0;    /* currently baked into textures/colors */
 
 void dc_vismono_set(u8 r, u8 g, u8 b, u8 a) {
     sVisMonoWant = a ? (((u32)a << 24) | ((u32)r << 16) | ((u32)g << 8) | b) : 0;
@@ -3948,8 +4013,8 @@ static void pvr_rebuild_tex_header(TextureCacheEntry* entry) {
     int th = entry->pow2Info.padded_h;
     u32 pfmt = pvr_tex_fmt_for(entry->fmt, entry->siz);
     /* Texture wrapping: translate N64 cms/cmt to PVR uv_clamp/uv_flip */
-    u32 cms = sTiles[0].cms & ~(u32)(entry->pad[1] & 1);        /* mirror already baked in */
-    u32 cmt = sTiles[0].cmt & ~(u32)((entry->pad[1] >> 1) & 1);
+    u32 cms = tile_eff_cm(sTiles[0].cms, sTiles[0].masks, sTiles[0].uls, sTiles[0].lrs) & ~(u32)(entry->pad[1] & 1);
+    u32 cmt = tile_eff_cm(sTiles[0].cmt, sTiles[0].maskt, sTiles[0].ult, sTiles[0].lrt) & ~(u32)((entry->pad[1] >> 1) & 1);
 
     sPvrHdrTex.m0.list_type = sPvrCurrentList;
     /* The offset color (oargb) is shared by the sDoAdd offset color and vertex
@@ -4297,8 +4362,8 @@ static inline int mtx_needs_stencil(void) {
 /* Start or continue a multi-tex batch for the given tile 1 texture */
 static void mtx_ensure_batch(void) {
     TextureCacheEntry* entry = sTiles[1].texture;
-    u32 cms = sTiles[1].cms;
-    u32 cmt = sTiles[1].cmt;
+    u32 cms = tile_eff_cm(sTiles[1].cms, sTiles[1].masks, sTiles[1].uls, sTiles[1].lrs);
+    u32 cmt = tile_eff_cm(sTiles[1].cmt, sTiles[1].maskt, sTiles[1].ult, sTiles[1].lrt);
 
     if (!entry) {
         return;
@@ -4384,8 +4449,10 @@ static void pt_start_batch(void) {
                           pfmt,// | PVR_TXRFMT_NONTWIDDLED,
                           tw, th, texID, pvr_tex_filter());
         cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
-        u32 cms = sTiles[0].cms & ~(u32)(sCurrentboundTexture->pad[1] & 1);
-        u32 cmt = sTiles[0].cmt & ~(u32)((sCurrentboundTexture->pad[1] >> 1) & 1);
+        u32 cms = tile_eff_cm(sTiles[0].cms, sTiles[0].masks, sTiles[0].uls, sTiles[0].lrs) &
+                  ~(u32)(sCurrentboundTexture->pad[1] & 1);
+        u32 cmt = tile_eff_cm(sTiles[0].cmt, sTiles[0].maskt, sTiles[0].ult, sTiles[0].lrt) &
+                  ~(u32)((sCurrentboundTexture->pad[1] >> 1) & 1);
         int uv_clamp = 0, uv_flip = 0;
         if (cms & 2) uv_clamp |= PVR_UVCLAMP_U;
         if (cmt & 2) uv_clamp |= PVR_UVCLAMP_V;
@@ -4507,7 +4574,8 @@ static void tr_start_batch(void) {
             cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
             cxt.txr2.env = PVR_TXRENV_MODULATEALPHA;
             {
-                u32 cms = sTiles[0].cms, cmt = sTiles[0].cmt;
+                u32 cms = tile_eff_cm(sTiles[0].cms, sTiles[0].masks, sTiles[0].uls, sTiles[0].lrs);
+                u32 cmt = tile_eff_cm(sTiles[0].cmt, sTiles[0].maskt, sTiles[0].ult, sTiles[0].lrt);
                 int uvc = 0, uvf = 0;
                 if (cms & 2) uvc |= PVR_UVCLAMP_U;
                 if (cmt & 2) uvc |= PVR_UVCLAMP_V;
@@ -4546,8 +4614,10 @@ static void tr_start_batch(void) {
                           pfmt,// | PVR_TXRFMT_NONTWIDDLED,
                           tw, th, texID, pvr_tex_filter());
         cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
-        u32 cms = sTiles[0].cms & ~(u32)(sCurrentboundTexture->pad[1] & 1);
-        u32 cmt = sTiles[0].cmt & ~(u32)((sCurrentboundTexture->pad[1] >> 1) & 1);
+        u32 cms = tile_eff_cm(sTiles[0].cms, sTiles[0].masks, sTiles[0].uls, sTiles[0].lrs) &
+                  ~(u32)(sCurrentboundTexture->pad[1] & 1);
+        u32 cmt = tile_eff_cm(sTiles[0].cmt, sTiles[0].maskt, sTiles[0].ult, sTiles[0].lrt) &
+                  ~(u32)((sCurrentboundTexture->pad[1] >> 1) & 1);
         int uv_clamp = 0, uv_flip = 0;
         if (cms & 2) uv_clamp |= PVR_UVCLAMP_U;
         if (cmt & 2) uv_clamp |= PVR_UVCLAMP_V;
@@ -5706,6 +5776,11 @@ static void handle_vtx(u32 w0, u32 w1) {
         Vtx_t* v = &src[i].v;
         LoadedVertex* d = &sVertexBuffer[v0 + i];
 
+#ifndef DC_NO_VTX_PREFETCH
+        /* the game's vertices come from main RAM, mostly not in the cache (a quarter of this
+           function's data-cache misses): fetch the next 32-byte line (two vertices) ahead */
+        if (!(i & 1) && i + 2 < n) SHZ_PREFETCH(&src[i + 2]);
+#endif
         sEVC[v0 + i].key = 0;
         shz_vec3_t pos = shz_vec3_init((float)v->ob[0], (float)v->ob[1], (float)v->ob[2] + menuZOff);
         shz_vec4_t clip = shz_xmtrx_transform_vec4(shz_vec3_vec4(pos, 1.0f));
@@ -6115,19 +6190,19 @@ static void handle_setnum_lights(u32 w1) {
    across many triangles, so derive the per-vertex constants ONCE per state change
    instead of per triangle (was: 2 divides + shift calc + a full get_combiner_color
    on EVERY triangle). sEmitCacheDirty is set by every handler that writes a dep. */
-static float sEC_invTexW = 1.0f, sEC_invTexH = 1.0f;
-static float sEC_uls = 0.0f, sEC_ult = 0.0f;
-static float sEC_uShiftMul = 1.0f, sEC_vShiftMul = 1.0f;
-static int sEC_shadeConst = 0;
-static int sEC_combAffine = 0;         /* combiner is affine in shade: out = A*shade + B */
-static float sEC_combA[4] = { 1, 1, 1, 1 };
-static float sEC_combB[4] = { 0, 0, 0, 0 };
-static u32 sEC_precompArgb = 0;
+static DC_HOT float sEC_invTexW = 1.0f, sEC_invTexH = 1.0f;
+static DC_HOT float sEC_uls = 0.0f, sEC_ult = 0.0f;
+static DC_HOT float sEC_uShiftMul = 1.0f, sEC_vShiftMul = 1.0f;
+static DC_HOT int sEC_shadeConst = 0;
+static DC_HOT int sEC_combAffine = 0;         /* combiner is affine in shade: out = A*shade + B */
+static DC_HOT float sEC_combA[4] = { 1, 1, 1, 1 };
+static DC_HOT float sEC_combB[4] = { 0, 0, 0, 0 };
+static DC_HOT u32 sEC_precompArgb = 0;
 /* fog_oargb (the dual-purpose offset-color / vertex-fog-coeff field) is a
    per-state CONSTANT whenever sDoAdd != 0 (it packs env/prim color and never
    reads src->fog) — precompute once per state change instead of per vertex. */
-static int sEC_fogConst = 0;
-static u32 sEC_fogOargbConst = 0;
+static DC_HOT int sEC_fogConst = 0;
+static DC_HOT u32 sEC_fogOargbConst = 0;
 static void emit_cache_rebuild(void) {
     sEC_invTexW = shz_divf_fsrra(sCurrentTexUScale, (float)(sCurrentTexWidth > 0 ? sCurrentTexWidth : 1));
     sEC_invTexH = shz_divf_fsrra(sCurrentTexVScale, (float)(sCurrentTexHeight > 0 ? sCurrentTexHeight : 1));
@@ -6224,7 +6299,7 @@ typedef struct TriSetup {
     int mtexState, mtSky, mtSilInTex1;
     u8 mtBaseInv;
 } TriSetup;
-static TriSetup sTS;
+static DC_HOT TriSetup sTS;
 static void tri_setup_build(void) {
     /* Everything below that is constant over the triangle is read once here: the loop
        calls functions (get_combiner_color, resolve_tile_texture) that the compiler must
@@ -6313,6 +6388,125 @@ static void tri_setup_build(void) {
     sTriSetupOk = 1;
 }
 
+/* A vertex's emitted colour, offset colour and texture coordinates under the current state
+   (sTS, the emit cache), into vc with the state key. Out of line: emit_triangle_fast's per-vertex
+   loop runs it once per vertex per state, and reuses vc for the vertex's other triangles. */
+static __attribute__((noinline)) void evc_fill(const LoadedVertex* src, EmitVtxCache* vc, u32 triKey) {
+    const int damage = sTS.damage;
+    const int fogConstOn = sEC_fogConst;
+    const u32 fogConstVal = sEC_fogOargbConst;
+    const int shade_const = sEC_shadeConst;
+    const u32 precomputed_argb = sEC_precompArgb;
+    const int affine = sEC_combAffine;
+    const int envMul = sTS.envMul;
+    const int morpha = sTS.morpha;
+    const int untexFog = sTS.untexFog;
+    const int ufr = sTS.ufr, ufg = sTS.ufg, ufb = sTS.ufb;
+    const u32 dim = sTS.dim;
+    uint32_t fog_oargb;
+    u32 packed_color;
+
+    /* Damage-flash redirect: scale the captured per-object color by this
+       vertex's fog coefficient and pack it into the post-texture offset color
+       (PVR adds oargb after texturing: tex*shade + oargb). Header fog is forced
+       off while the flag is set, so this is the only fog contribution and it's
+       a per-object color instead of the global gray register. */
+    if (damage) {
+        float f = src->fog * (1.0f / 255.0f);
+        fog_oargb = 0xff000000u
+                  | ((u32)(u8)(sDamageR * f) << 16)
+                  | ((u32)(u8)(sDamageG * f) << 8)
+                  |  (u32)(u8)(sDamageB * f);
+    } else {
+        fog_oargb = fogConstOn ? fogConstVal : ((u32)src->fog << 24);
+        if (sShadeAdd)
+            fog_oargb |= ((u32)src->color.r << 16) | ((u32)src->color.g << 8) | (u32)src->color.b;
+    }
+
+    if (shade_const) {
+        packed_color = precomputed_argb;
+    } else if (affine) {
+        /* out = A*shade + B (precomputed per state) -- 4 madds, not the mux eval. */
+        float sr = src->color.r * (1.0f / 255.0f), sg = src->color.g * (1.0f / 255.0f);
+        float sb = src->color.b * (1.0f / 255.0f), sa = src->color.a * (1.0f / 255.0f);
+        float r = sEC_combA[0] * sr + sEC_combB[0];
+        float g = sEC_combA[1] * sg + sEC_combB[1];
+        float b = sEC_combA[2] * sb + sEC_combB[2];
+        float a = sEC_combA[3] * sa + sEC_combB[3];
+        r = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+        g = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
+        b = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
+        a = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
+        packed_color = ((u32)(u8)(a * 255.0f) << 24) | ((u32)(u8)(r * 255.0f) << 16) |
+                       ((u32)(u8)(g * 255.0f) << 8) | (u32)(u8)(b * 255.0f);
+    } else {
+        float shade[4] = {
+            src->color.r * (1.0f / 255.0f), src->color.g * (1.0f / 255.0f),
+            src->color.b * (1.0f / 255.0f), src->color.a * (1.0f / 255.0f)
+        };
+        float combined[4];
+        get_combiner_color(shade, combined);
+        if (envMul) {
+            combined[0] *= sEnvColor[0];
+            combined[1] *= sEnvColor[1];
+            combined[2] *= sEnvColor[2];
+        }
+        u8 cr = (uint8_t)(combined[0] * 255.0f);
+        u8 cg = (uint8_t)(combined[1] * 255.0f);
+        u8 cb = (uint8_t)(combined[2] * 255.0f);
+        u8 ca = (uint8_t)(combined[3] * 255.0f);
+        packed_color = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+    }
+    if (damage) {
+        /* fog is a lerp toward the fog colour, not an add: scale the lit colour by 1-f
+           (with the add alone, white parts of Link stayed white through the red flash) */
+        const u32 k = 255u - src->fog;
+        const u32 r = ((packed_color >> 16) & 0xFF) * k / 255u, g = ((packed_color >> 8) & 0xFF) * k / 255u;
+        const u32 b = (packed_color & 0xFF) * k / 255u;
+
+        packed_color = (packed_color & 0xFF000000u) | (r << 16) | (g << 8) | b;
+    }
+    if (morpha) {
+        u8 a = (u8)(((packed_color >> 24) & 0xFF) * MORPHA_BODY_ALPHA);
+        packed_color = ((u32)a << 24) | 0xffffff;
+        fog_oargb = 0xff000000u | ((u32)MORPHA_BODY_R << 16) |
+                    ((u32)MORPHA_BODY_G << 8) | (u32)MORPHA_BODY_B;
+    }
+    if (untexFog) {
+        int f = src->fog;
+        int r = (packed_color >> 16) & 0xFF, g = (packed_color >> 8) & 0xFF, b = packed_color & 0xFF;
+        r += (ufr - r) * f / 255;
+        g += (ufg - g) * f / 255;
+        b += (ufb - b) * f / 255;
+        packed_color = (packed_color & 0xFF000000u) | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+    }
+    if (sVisMonoCur) { /* flashback desaturation; off almost always, so test it once */
+        packed_color = vismono_argb(packed_color);
+        fog_oargb = vismono_argb(fog_oargb);
+    }
+    if (dim < 255u) {
+        u32 a = packed_color & 0xFF000000u;
+        u32 r = (((packed_color >> 16) & 0xFF) * dim / 255u);
+        u32 g = (((packed_color >> 8) & 0xFF) * dim / 255u);
+        u32 b = ((packed_color & 0xFF) * dim / 255u);
+        packed_color = a | (r << 16) | (g << 8) | b;
+        {
+            u32 fa = fog_oargb & 0xFF000000u;
+            u32 fr = (((fog_oargb >> 16) & 0xFF) * dim / 255u);
+            u32 fg = (((fog_oargb >> 8) & 0xFF) * dim / 255u);
+            u32 fb = ((fog_oargb & 0xFF) * dim / 255u);
+            fog_oargb = fa | (fr << 16) | (fg << 8) | fb;
+        }
+    }
+
+
+    vc->key = triKey;
+    vc->argb = packed_color;
+    vc->oargb = fog_oargb;
+    vc->u = (src->u - sEC_uls) * sEC_uShiftMul * sEC_invTexW;
+    vc->v = (src->v - sEC_ult) * sEC_vShiftMul * sEC_invTexH;
+}
+
 static DC_TRI_SECTION void emit_triangle_fast(LoadedVertex* v0, LoadedVertex* v1, LoadedVertex* v2) {
 #ifdef DC_PIXEL_TRACE
     /* -DDC_PIXEL_TRACE -DDC_PX=x -DDC_PY=y (framebuffer pixels): print every triangle drawn over that
@@ -6393,23 +6587,15 @@ static DC_TRI_SECTION void emit_triangle_fast(LoadedVertex* v0, LoadedVertex* v1
         s2DDepth += OVERLAY_Z_STEP;
     else if (sTS.advSky)
         if (sSkyZ < 1.0e-5f) sSkyZ *= 1.0f + 1.0f / 4096.0f; /* keep submission order under TR autosort */
-    float inv_texW = sEC_invTexW;
-    float inv_texH = sEC_invTexH;
     float uls = sEC_uls;
     float ult = sEC_ult;
-    float u_shift_mul = sEC_uShiftMul;
-    float v_shift_mul = sEC_vShiftMul;
     int shade_const = sEC_shadeConst;
-    u32 precomputed_argb = sEC_precompArgb;
 
     const int damage = sTS.damage;
-    const int fogConstOn = sEC_fogConst;
-    const u32 fogConstVal = sEC_fogOargbConst;
     const int affine = sEC_combAffine;
     const int envMul = sTS.envMul;
     const int morpha = sTS.morpha;
     const int untexFog = sTS.untexFog;
-    const int ufr = sTS.ufr, ufg = sTS.ufg, ufb = sTS.ufb;
     const u32 dim = sTS.dim;
     const int zconstOn = sTS.zmode != 0;
     const float zconst = sTS.zmode == 1 ? s2DDepth * 1e6f : (sTS.zmode == 2 ? sSkyZ : 0.0f);
@@ -6448,6 +6634,43 @@ static DC_TRI_SECTION void emit_triangle_fast(LoadedVertex* v0, LoadedVertex* v1
             zslope = 1.5f * (fabsf(dzdx) + fabsf(dzdy)) * zscale;
         }
     }
+#if !defined(DC_PIXEL_TRACE) && !defined(DC_EMIT_GENERAL)
+    /* The common case: straight to the PVR (no buffered list, two-texture pass, constant depth
+       or decal offset). Only the cache lookup, the depth and the store-queue write per vertex;
+       everything else is per state (evc_fill). -DDC_EMIT_GENERAL turns it off. */
+    if (!mtexState && !sPtBuffering && !sTrBuffering && !zconstOn && !(zbias > 0.0f)) {
+        for (int i = 0; i < 3; i++) {
+            LoadedVertex* const src = srcs[i];
+            const u32 vidx = (u32)(src - sVertexBuffer);
+            EmitVtxCache tmp;
+            EmitVtxCache* vc = &tmp;
+
+#ifndef DC_NO_EVC
+            if (vidx < (u32)UCODE_MAX_VERTS) {
+                vc = &sEVC[vidx];
+                if (vc->key != triKey) evc_fill(src, vc, triKey);
+            } else
+#endif
+                evc_fill(src, vc, triKey);
+            float pvr_z = src->inv_w * zscale;
+            if (pvr_z < 0.0000001f) pvr_z = 0.0000001f;
+            if (pvr_z > max_z) max_z = pvr_z;
+            if (pvr_z > sFrameMaxZ) sFrameMaxZ = pvr_z;
+            dc_fast_t* const dst = (dc_fast_t*)pvr_dr_target(sDrState);
+            dst->vert.x = src->screen_x;
+            dst->vert.y = src->screen_y;
+            dst->vert.z = pvr_z;
+            dst->texture.u = vc->u;
+            dst->texture.v = vc->v;
+            dst->color.packed = vc->argb;
+            dst->oargb = vc->oargb;
+            dst->flags = (i == 2) ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+            pvr_dr_commit(dst);
+        }
+        sPvrFrameBytes += 96;
+        return;
+    }
+#endif
     for (int i = 0; i < 3; i++) {
         LoadedVertex* src = srcs[i];
         const u32 vidx = (u32)(src - sVertexBuffer);
@@ -6468,111 +6691,17 @@ static DC_TRI_SECTION void emit_triangle_fast(LoadedVertex* v0, LoadedVertex* v1
             tu = vc->u;
             tv = vc->v;
         } else {
+            EmitVtxCache tmp;
+            EmitVtxCache* const c = vc ? vc : &tmp;
+
 #ifdef DC_PERF
             gDcEvcMiss++;
 #endif
-        /* Damage-flash redirect: scale the captured per-object color by this
-           vertex's fog coefficient and pack it into the post-texture offset color
-           (PVR adds oargb after texturing: tex*shade + oargb). Header fog is forced
-           off while the flag is set, so this is the only fog contribution and it's
-           a per-object color instead of the global gray register. */
-        if (damage) {
-            float f = src->fog * (1.0f / 255.0f);
-            fog_oargb = 0xff000000u
-                      | ((u32)(u8)(sDamageR * f) << 16)
-                      | ((u32)(u8)(sDamageG * f) << 8)
-                      |  (u32)(u8)(sDamageB * f);
-        } else {
-            fog_oargb = fogConstOn ? fogConstVal : ((u32)src->fog << 24);
-            if (sShadeAdd)
-                fog_oargb |= ((u32)src->color.r << 16) | ((u32)src->color.g << 8) | (u32)src->color.b;
-        }
-
-        if (shade_const) {
-            packed_color = precomputed_argb;
-        } else if (affine) {
-            /* out = A*shade + B (precomputed per state) -- 4 madds, not the mux eval. */
-            float sr = src->color.r * (1.0f / 255.0f), sg = src->color.g * (1.0f / 255.0f);
-            float sb = src->color.b * (1.0f / 255.0f), sa = src->color.a * (1.0f / 255.0f);
-            float r = sEC_combA[0] * sr + sEC_combB[0];
-            float g = sEC_combA[1] * sg + sEC_combB[1];
-            float b = sEC_combA[2] * sb + sEC_combB[2];
-            float a = sEC_combA[3] * sa + sEC_combB[3];
-            r = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
-            g = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
-            b = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
-            a = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
-            packed_color = ((u32)(u8)(a * 255.0f) << 24) | ((u32)(u8)(r * 255.0f) << 16) |
-                           ((u32)(u8)(g * 255.0f) << 8) | (u32)(u8)(b * 255.0f);
-        } else {
-            float shade[4] = {
-                src->color.r * (1.0f / 255.0f), src->color.g * (1.0f / 255.0f),
-                src->color.b * (1.0f / 255.0f), src->color.a * (1.0f / 255.0f)
-            };
-            float combined[4];
-            get_combiner_color(shade, combined);
-            if (envMul) {
-                combined[0] *= sEnvColor[0];
-                combined[1] *= sEnvColor[1];
-                combined[2] *= sEnvColor[2];
-            }
-            u8 cr = (uint8_t)(combined[0] * 255.0f);
-            u8 cg = (uint8_t)(combined[1] * 255.0f);
-            u8 cb = (uint8_t)(combined[2] * 255.0f);
-            u8 ca = (uint8_t)(combined[3] * 255.0f);
-            packed_color = (ca << 24) | (cr << 16) | (cg << 8) | cb;
-        }
-        if (damage) {
-            /* fog is a lerp toward the fog colour, not an add: scale the lit colour by 1-f
-               (with the add alone, white parts of Link stayed white through the red flash) */
-            const u32 k = 255u - src->fog;
-            const u32 r = ((packed_color >> 16) & 0xFF) * k / 255u, g = ((packed_color >> 8) & 0xFF) * k / 255u;
-            const u32 b = (packed_color & 0xFF) * k / 255u;
-
-            packed_color = (packed_color & 0xFF000000u) | (r << 16) | (g << 8) | b;
-        }
-        if (morpha) {
-            u8 a = (u8)(((packed_color >> 24) & 0xFF) * MORPHA_BODY_ALPHA);
-            packed_color = ((u32)a << 24) | 0xffffff;
-            fog_oargb = 0xff000000u | ((u32)MORPHA_BODY_R << 16) |
-                        ((u32)MORPHA_BODY_G << 8) | (u32)MORPHA_BODY_B;
-        }
-        if (untexFog) {
-            int f = src->fog;
-            int r = (packed_color >> 16) & 0xFF, g = (packed_color >> 8) & 0xFF, b = packed_color & 0xFF;
-            r += (ufr - r) * f / 255;
-            g += (ufg - g) * f / 255;
-            b += (ufb - b) * f / 255;
-            packed_color = (packed_color & 0xFF000000u) | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
-        }
-        if (sVisMonoCur) { /* flashback desaturation; off almost always, so test it once */
-            packed_color = vismono_argb(packed_color);
-            fog_oargb = vismono_argb(fog_oargb);
-        }
-        if (dim < 255u) {
-            u32 a = packed_color & 0xFF000000u;
-            u32 r = (((packed_color >> 16) & 0xFF) * dim / 255u);
-            u32 g = (((packed_color >> 8) & 0xFF) * dim / 255u);
-            u32 b = ((packed_color & 0xFF) * dim / 255u);
-            packed_color = a | (r << 16) | (g << 8) | b;
-            {
-                u32 fa = fog_oargb & 0xFF000000u;
-                u32 fr = (((fog_oargb >> 16) & 0xFF) * dim / 255u);
-                u32 fg = (((fog_oargb >> 8) & 0xFF) * dim / 255u);
-                u32 fb = ((fog_oargb & 0xFF) * dim / 255u);
-                fog_oargb = fa | (fr << 16) | (fg << 8) | fb;
-            }
-        }
-
-        tu = (src->u - uls) * u_shift_mul * inv_texW;
-        tv = (src->v - ult) * v_shift_mul * inv_texH;
-        if (vc) {
-            vc->key = triKey;
-            vc->argb = packed_color;
-            vc->oargb = fog_oargb;
-            vc->u = tu;
-            vc->v = tv;
-        }
+            evc_fill(src, c, triKey);
+            packed_color = c->argb;
+            fog_oargb = c->oargb;
+            tu = c->u;
+            tv = c->v;
         }
 
 #ifdef DC_PIXEL_TRACE
@@ -6970,11 +7099,11 @@ typedef struct DlCull {
 #define DLCULL_BITS 11
 #define DLCULL_N (1 << DLCULL_BITS)
 static DlCull sDlCull[DLCULL_N];
-static DlCull* sDlCur;                       /* entry of the list being walked, or NULL */
-static int sDlSkipGeo;                       /* walking a culled list: no G_VTX, no triangles */
+static DC_HOT DlCull* sDlCur;                       /* entry of the list being walked, or NULL */
+static DC_HOT int sDlSkipGeo;                       /* walking a culled list: no G_VTX, no triangles */
 /* Per vertex slot: the entry whose G_VTX filled it, low bit set if that G_VTX was skipped
    (the slot holds nothing valid). One word so the per-triangle check is three loads. */
-static uintptr_t sSlotTag[UCODE_MAX_VERTS];
+static DC_HOT uintptr_t sSlotTag[UCODE_MAX_VERTS];
 static u32 sDlCullClearFrame;
 #ifdef DC_PROFILE
 static u32 sDlCullSkipped, sDlCullSkippedVtx;
@@ -7141,7 +7270,7 @@ static int dlcull_mtx_offscreen(Gfx* dl) {
 
 #ifdef DC_PROFILE
 /* Why triangles are dropped before drawing (fast path), printed every 300 frames. */
-static struct { u32 in, off, offroom, behind, back, drawn, clipped, wholeOffTris, wholeOffDls, dls; } sTriCull;
+static DC_HOT struct { u32 in, off, offroom, behind, back, drawn, clipped, wholeOffTris, wholeOffDls, dls; } sTriCull;
 /* Wholly off-screen lists that autocull did not skip, triangles by reason: 0 no entry (this
    frame's own list or table full), 1-5 ruled out (DLWHY_*), 6 learning, 7 cullable but its
    box was not outside one plane. */
@@ -7149,7 +7278,7 @@ static u32 sOffWhyTris[8], sOffWhyDls[8];
 /* Per display-list call (innermost): its own triangles and how many were off-screen, to see
    how much a whole-DL bounds test could skip. */
 static u32 sDlIn[18], sDlOff[18];
-static int sDlDepth;
+static DC_HOT int sDlDepth;
 #define TRICULL(f) (sTriCull.f++)
 #else
 #define TRICULL(f) ((void)0)
@@ -7164,7 +7293,7 @@ static u32 sInvisTris;
 
 static DC_TRI_SECTION void push_triangle(int v0, int v1, int v2) {
     PROF_BEGIN(sPF_Tri);
-    sDbgTriIn++;
+    DBG_TRICOUNT(sDbgTriIn++);
     TRICULL(in);
 #ifdef DC_PROFILE
     sDlIn[sDlDepth]++;
@@ -7277,13 +7406,29 @@ static DC_TRI_SECTION void push_triangle(int v0, int v1, int v2) {
         // --- Fast path: no clipping needed   ---
         // Backface cull using pre-transformed screen coords (no inv_w needed).
         // Screen-space cross has flipped sign vs NDC due to Y negation.
-        if (sGeometryMode & (G_CULL_FRONT | G_CULL_BACK)) {
-            float dx1 = vert0->screen_x - vert1->screen_x;
-            float dy1 = vert0->screen_y - vert1->screen_y;
-            float dx2 = vert2->screen_x - vert1->screen_x;
-            float dy2 = vert2->screen_y - vert1->screen_y;
-            float cross = dx1 * dy2 - dy1 * dx2;
+        const float dx1 = vert0->screen_x - vert1->screen_x;
+        const float dy1 = vert0->screen_y - vert1->screen_y;
+        const float dx2 = vert2->screen_x - vert1->screen_x;
+        const float dy2 = vert2->screen_y - vert1->screen_y;
+        const float cross = dx1 * dy2 - dy1 * dx2;
 
+        /* Zero area: nothing to draw on the N64, but the PVR can rasterise it as a short line.
+           MM hides actors by scaling them to 0 and still draws them: after the Great Fairy
+           reunion she stays at scale 0, her double-sided hair and dress (no culling) all on
+           one point, and real hardware drew a black line where she vanished. */
+        if (cross == 0.0f) {
+#ifdef DC_ZERO_TRACE /* test: count the zero-area triangles dropped here, and which list sent them */
+            {
+                extern u32 gDcZeroTris, gDcZeroDl;
+                gDcZeroTris++;
+                gDcZeroDl = sDlCur ? (u32)sDlCur->dl : 0;
+            }
+#endif
+            TRICULL(back);
+            PROF_END(sPF_Tri);
+            return;
+        }
+        if (sGeometryMode & (G_CULL_FRONT | G_CULL_BACK)) {
             if ((sGeometryMode & G_CULL_BACK) && cross <= 0.0f) {
                 TRICULL(back);
                 PROF_END(sPF_Tri);
@@ -7296,29 +7441,33 @@ static DC_TRI_SECTION void push_triangle(int v0, int v1, int v2) {
             }
         }
 
-        sDbgFastEmit++;
+        DBG_TRICOUNT(sDbgFastEmit++);
         TRICULL(drawn);
 #ifdef DC_PROFILE
         if (sProfInRoom && !sPtBuffering && !sTrBuffering) gDcProfRoomDirect++;
 #endif
+#if WALK_STATS /* the boot-trace perf report's list split */
         if (sPtBuffering) sDbgPolyPT++;
         else if (sTrBuffering) sDbgPolyTR++;
         else if (sPvrCurrentList == PVR_LIST_OP_POLY) sDbgPolyOP++;
         else if (sPvrCurrentList == PVR_LIST_TR_POLY) sDbgPolyTR++;
         else sDbgPolyPT++;
+#endif
         emit_triangle_n64(vert0, vert1, vert2, 0);
     } else {
-        sDbgClipEmit++;
+        DBG_TRICOUNT(sDbgClipEmit++);
         TRICULL(clipped);
         PROF_CAND_WHY(WHY_CLIP);
 #ifdef DC_PROFILE
         if (sProfInRoom) gDcProfRoomClip++;
 #endif
+#if WALK_STATS /* the boot-trace perf report's list split */
         if (sPtBuffering) sDbgPolyPT++;
         else if (sTrBuffering) sDbgPolyTR++;
         else if (sPvrCurrentList == PVR_LIST_OP_POLY) sDbgPolyOP++;
         else if (sPvrCurrentList == PVR_LIST_TR_POLY) sDbgPolyTR++;
         else sDbgPolyPT++;
+#endif
         int numOut = clip_polygon(v0, v1, v2);
         if (numOut < 3) {
             PROF_END(sPF_Tri);
@@ -9410,6 +9559,16 @@ void pc_process_displaylist(Gfx* dl) {
     uint64_t _tFin1 = timer_ns_gettime64();
     sFrameFinishNs += _tFin1 - _tFlush1 - sPresentHoldNs;   /* GPU wait */
     sFrameCount++;
+#ifdef DC_ZERO_TRACE
+    {
+        extern u32 gDcZeroTris, gDcZeroDl;
+        if ((sFrameCount % 100) == 0) {
+            printf("ZEROTRIS f%u %u per 100 frames, last list %08X\n", (unsigned)sFrameCount, (unsigned)gDcZeroTris,
+                   (unsigned)gDcZeroDl);
+            gDcZeroTris = 0;
+        }
+    }
+#endif
 #ifdef DC_DIAG
     DcDiag_FrameTick();
 #ifdef DC_DIAG_TEST_CRASH
@@ -9848,6 +10007,15 @@ int main(int argc, char** argv) {
         6
     };
     pvr_init(&pvr_params);
+#ifdef DC_DEBUG_INFO
+    {
+        /* count the PVR's out-of-memory / overflow interrupts (KOS hooks them only in its debug
+           builds): a hardware-only cause of polygons missing for a frame (flicker) that Flycast
+           does not model. Shown on the pause screen readout. */
+        extern void DcPvrErr_Hook(void);
+        DcPvrErr_Hook();
+    }
+#endif
 #ifdef DC_DIAG
     DcDiag_Init(thd_get_current());
 #endif

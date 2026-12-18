@@ -47,9 +47,9 @@ CFLAGS := -Os -flto -Wall -std=gnu23 -funsigned-char -DLINUX -D_LANGUAGE_C -DMM_
 CFLAGS += $(LTO_FLAGS) $(EXTRA_CFLAGS)
 
 # Debug information for bug reports (pause screen and VMU, src/code/z_play.c and
-# src/dreamcast/dc_prof.c): off unless DC_DEBUG_INFO=1. It needs the frame timers of the hitch
+# src/dreamcast/dc_prof.c): on unless DC_DEBUG_INFO=0. It needs the frame timers of the hitch
 # log, kept silent unless the build asks for the hitch log itself.
-DC_DEBUG_INFO ?= 0
+DC_DEBUG_INFO ?= 1
 ifeq ($(DC_DEBUG_INFO),1)
 CFLAGS += -DDC_DEBUG_INFO -DDC_PERF_HUD
 # stall watchdog and crash reporter on the TV and VMU (src/dreamcast/dc_diag.c)
