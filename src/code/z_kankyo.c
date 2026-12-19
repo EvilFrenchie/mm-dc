@@ -3487,7 +3487,18 @@ void Environment_DrawSkyboxStars(PlayState* play) {
 
         gSPDisplayList(sSkyboxStarsDList, gfx);
 
+#ifdef __DREAMCAST__
+        /* DC renderer marker: the stars sit just in front of the sky, behind the world */
+        gfx->words.w0 = 0x424C4E44u; /* 'BLND' */
+        gfx->words.w1 = 0x53545231u; /* 'STR1' */
+        gfx++;
+#endif
         Environment_DrawSkyboxStarsImpl(play, &gfx);
+#ifdef __DREAMCAST__
+        gfx->words.w0 = 0x424C4E44u;
+        gfx->words.w1 = 0x53545230u; /* 'STR0' */
+        gfx++;
+#endif
 
         gSPEndDisplayList(gfx++);
 

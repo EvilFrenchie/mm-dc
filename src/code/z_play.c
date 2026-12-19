@@ -1377,10 +1377,35 @@ void Play_DrawMain(PlayState* this) {
 
             TransitionFade_Draw(&this->unk_18E48, &sp218);
 
+#ifdef DC_TEST_VISMONO /* test: force the cutscene black-and-white effect on */
+            gPlayVisMonoColor.r = gPlayVisMonoColor.g = gPlayVisMonoColor.b = gPlayVisMonoColor.a = 255;
+#endif
+#if defined(__DREAMCAST__) && !defined(DC_VISMONO_N64PASS) /* the flag: the old way, for comparisons */
+            {
+                /* DC: the N64 pass re-reads the finished framebuffer through a TLUT (CI8 texrects of
+                   segment 0x0F), which the PVR can't do: run as-is it drew a garbage full-screen
+                   layer (the Song of Time memory came out red and pink, letterbox included). The
+                   renderer applies the same transform to every colour source instead (main.c,
+                   dc_vismono_set). The N64 pass ignores prim alpha (its blender just writes the
+                   result), so any alpha above 0 is the full effect. */
+                extern void dc_vismono_set(u8 r, u8 g, u8 b, u8 a);
+
+                if (gPlayVisMonoColor.a != 0) {
+                    dc_vismono_set(gPlayVisMonoColor.r, gPlayVisMonoColor.g, gPlayVisMonoColor.b, 255);
+                    /* the N64 pass runs here: what is drawn after it keeps its colours */
+                    sp218->words.w0 = 0x424C4E44u; /* 'BLND' */
+                    sp218->words.w1 = 0x564D4F46u; /* 'VMOF' */
+                    sp218++;
+                } else {
+                    dc_vismono_set(0, 0, 0, 0);
+                }
+            }
+#else
             if (gPlayVisMonoColor.a != 0) {
                 sPlayVisMono.vis.primColor.rgba = gPlayVisMonoColor.rgba;
                 VisMono_Draw(&sPlayVisMono, &sp218);
             }
+#endif
 
             gSPEndDisplayList(sp218++);
             Gfx_Close(sp214, sp218);

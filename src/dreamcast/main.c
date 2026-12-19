@@ -935,6 +935,7 @@ static u8 sPauseBackdropDim = 255; /* backdrop brightness 0..255; set by 'PD'+le
    A translucent fill deferred out of the OPA phase is placed just in front of
    it (see handle_fillrect). */
 static DC_HOT float sFrameMaxZ = 0.0f;
+static int sStarBracket; /* between 'STR1' and 'STR0' (z_kankyo.c stars) */
 /* Depth for blended, non-z-tested geometry drawn during the OPA phase (the skybox in
    fog/night scenes, e.g. the Lost Woods intro). It is deferred to the TR list, which the
    PVR draws after all OP geometry, so at its own 1/w it covered the whole world. On the
@@ -1415,7 +1416,11 @@ static inline u32 pvr_tex_fmt_for(u32 fmt, u32 siz) {
    everything re-bakes -- naive per-frame rebake if the alpha ramps (sepia
    cutscene cmd); optimize later if it's too slow. */
 static u32 sVisMonoWant = 0;   /* 0xAARRGGBB prim (A = blend alpha); 0 = off */
-static DC_HOT u32 sVisMonoCur = 0;    /* currently baked into textures/colors */
+static u32 sVisMonoFrame = 0;  /* this frame's setting (the cache was flushed when it changed) */
+static DC_HOT u32 sVisMonoCur = 0;    /* applied now: sVisMonoFrame until the 'VMOF' marker, then 0 */
+/* Texture-cache version salt: a texture baked through the transform never matches a lookup
+   made with it off (the text box after 'VMOF') or the other way round. */
+#define VISMONO_TEX_SALT (sVisMonoCur ? 0x9E370001u : 0u)
 
 void dc_vismono_set(u8 r, u8 g, u8 b, u8 a) {
     sVisMonoWant = a ? (((u32)a << 24) | ((u32)r << 16) | ((u32)g << 8) | b) : 0;
@@ -3042,7 +3047,7 @@ static TextureCacheEntry* get_texture(u32 addr, u32 fmt, u32 siz, u32 width, u32
             } else {
                 /* tlutType is subsumed by tlutVersion: the checksum is computed over
                    the already-type-converted sTLUT[], so type is baked into it. */
-                if (e->tlutVersion == (((fmt == G_IM_FMT_CI) ? sTlutChecksum : 0) ^ sGetTexRecolor)) {
+                if (e->tlutVersion == (((fmt == G_IM_FMT_CI) ? sTlutChecksum : 0) ^ sGetTexRecolor ^ VISMONO_TEX_SALT)) {
                     sLastTexAddr = phys_addr;
                     sLastTexFmt = fmt;
                     sLastTexSiz = siz;
@@ -3279,7 +3284,7 @@ texture_ready:
     (*node)->line = line;
     (*node)->palette = palette;
     (*node)->tlutType = sTlutType;
-    (*node)->tlutVersion = ((fmt == G_IM_FMT_CI) ? sTlutChecksum : 0) ^ sGetTexRecolor; /* + recolour key */
+    (*node)->tlutVersion = ((fmt == G_IM_FMT_CI) ? sTlutChecksum : 0) ^ sGetTexRecolor ^ VISMONO_TEX_SALT; /* + recolour key */
     (*node)->id = id;
     (*node)->dirty = 0;
     (*node)->pad[1] = 0; /* flip bits baked into the texels: product textures only */
@@ -5644,8 +5649,25 @@ static void draw_texrect_impl(u32 w0, u32 w1, u32 w2, u32 w3, int flip) {
     pvr_poly_hdr_t __attribute__((aligned(32))) hdr;
     pvr_poly_compile(&hdr, &cxt);
     s2DDepth += OVERLAY_Z_STEP;
+    float rz = s2DDepth * 1e6f;
+#ifndef DC_STARS_ON_TOP
+    if (defer2d && sStarBracket) {
+        /* Night-sky stars (z_kankyo.c brackets them with 'STR1'/'STR0'): blended texrects
+           with no depth test, patched in right after the skybox. The N64 draws them there and
+           the world paints over them; deferred to the TR list at the 2D band they were drawn
+           over everything (stars across Link, the moon, the clock tower, the title-screen
+           mask). Like the translucent fills (handle_fillrect): just in front of the nearest
+           depth drawn so far (the sky), depth-tested, so the world covers them. */
+        if (sFrameMaxZ > 0.0f) {
+            rz = sFrameMaxZ * (1.0f + 1.0f / 256.0f);
+        } else {
+            if (sSkyZ < 1.0e-5f) sSkyZ *= 1.0f + 1.0f / 4096.0f;
+            rz = sSkyZ;
+        }
+    }
+#endif
     if (defer2d) {
-        if (tr_defer_quad_2d(&hdr, x0, y0, x1, y1, s2DDepth * 1e6f,
+        if (tr_defer_quad_2d(&hdr, x0, y0, x1, y1, rz,
                              u0, v0_uv, u1, v1_uv, argb)) {
             PROF_END(sPF_Draw2D);
             return;
@@ -5659,7 +5681,7 @@ static void draw_texrect_impl(u32 w0, u32 w1, u32 w2, u32 w3, int flip) {
     SHZ_PREFETCH(&hdr);
     shz_sq_memcpy32_1(pvr_dr_target(sDrState), &hdr);
     sPvrFrameBytes += 32;
-    pvr_submit_quad_tex(x0, y0, x1, y1, s2DDepth * 1e6f, u0, v0_uv, u1, v1_uv, argb, flip);
+    pvr_submit_quad_tex(x0, y0, x1, y1, rz, u0, v0_uv, u1, v1_uv, argb, flip);
     PROF_END(sPF_Draw2D);
 }
 
@@ -8674,6 +8696,24 @@ static void walk_dl_body(Gfx* dl, int depth) {
                     sLensBracket = 0;
                     sPvrNeedHeader = 1;
                 }
+            } else if (w1 == 0x564D4F46u) {
+                /* 'VMOF': where the N64 runs its VisMono pass (z_play.c): it desaturates the
+                   framebuffer drawn so far, so what comes after (the text box, the letterbox)
+                   keeps its colours. Stop the transform for the rest of the frame. */
+                if (sVisMonoCur) {
+                    flush_triangles();
+                    sVisMonoCur = 0;
+                    sEmitCacheDirty = 1;
+                    sCombCacheDirty = 1;
+                    sCcVer++;
+                    sPvrTexDirty = 1;
+                    sPvrColDirty = 1;
+                    sPvrNeedHeader = 1;
+                }
+            } else if (w1 == 0x53545231u || w1 == 0x53545230u) {
+                /* 'STR1' / 'STR0': night-sky stars bracket (see sStarBracket) */
+                flush_triangles();
+                sStarBracket = (w1 == 0x53545231u);
             } else if (w1 == 0x4D424C52u) {
                 /* 'MBLR': motion blur (see sMbTex) */
                 motion_blur_split();
@@ -9171,6 +9211,7 @@ static void dc_scene_lists_reset(void) {
     sScisActive = 0;
     pvr_submit_user_clip(0, 0, DC_FB_W, DC_FB_H);
     sFrameMaxZ = 0.0f;
+    sStarBracket = 0;
     sSkyZ = SKY_Z_START;
     pvr_set_zclip(0);
 
@@ -9432,9 +9473,9 @@ void pc_process_displaylist(Gfx* dl) {
 
     /* VisMono toggle/fade: rebake everything through the transform. Naive:
        a ramping alpha (sepia cmd) re-wipes every frame -- revisit if slow. */
-    if (sVisMonoWant != sVisMonoCur) {
+    if (sVisMonoWant != sVisMonoFrame) {
         static u32 sVisMonoLog = 0;
-        sVisMonoCur = sVisMonoWant;
+        sVisMonoFrame = sVisMonoCur = sVisMonoWant;
         flush_texture_cache_external();
         if (sBgCachedTexID) { pvr_mem_free(sBgCachedTexID); sBgCachedTexID = 0; }
         sEmitCacheDirty = 1;
@@ -9446,6 +9487,14 @@ void pc_process_displaylist(Gfx* dl) {
             sVisMonoLog++;
             printf("VISMONO: %08lx\n", (unsigned long)sVisMonoCur);
         }
+    } else if (sVisMonoCur != sVisMonoFrame) {
+        /* back on after last frame's 'VMOF' */
+        sVisMonoCur = sVisMonoFrame;
+        sEmitCacheDirty = 1;
+        sCombCacheDirty = 1;
+        sCcVer++;
+        sPvrTexDirty = 1;
+        sPvrColDirty = 1;
     }
 
  //   int count = sVblCounter;
