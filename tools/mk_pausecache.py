@@ -26,25 +26,24 @@ from pathlib import Path
 # (name, chunk size or None for a single block[, bytes to cache from the start])
 CHUNK = 2048
 FILES = [
-    # 4 KB blocks = one 32x32 RGBA32 icon: the HUD loads single icons from here when the
-    # B/C button items change, on top of the pause menu's whole-file read.
-    ("icon_item_static", 4096),
-    ("icon_item_24_static", None),
-    ("icon_item_field_static", None),
-    ("icon_item_dungeon_static", None),
-    ("icon_item_nes_static", None),
-    ("map_48x85_static", CHUNK),
-    ("map_name_static", CHUNK),
-    # Not pause-only: gameplay_keep is re-read on every area load and every time the pause
-    # menu closes (the menu builds over its slot). ~200 KB resident saves ~0.2 s each time.
-    ("gameplay_keep", None),
-    # Item-name labels, read on every cursor move in the menu: 123 x 1 KB per language,
-    # English first. Only the English set is cached; other languages read from disc.
-    ("item_name_static", 1024, 123 * 1024),
-    # Link's model (both ages, so switching age needs no disc read): re-read on every
-    # area load and every pause-menu close, like gameplay_keep.
-    ("object_link_boy", None),
-    ("object_link_child", None),
+    # MM: the item icon archive (all 32x32 RGBA32 icons, ~600 KB raw, ~295 KB packed). The
+    # pause menu reads all of it every time it opens (about 0.2 s of disc in Flycast, more on
+    # a real drive), and the HUD reads single icons from it on every area load and B/C button
+    # change. 4 KB blocks, so a single icon inflates one or two blocks. Free RAM in the
+    # heaviest areas was ~800 KB before this (DC_HEAP_LOW sweep, 2026-12-19). Link, gameplay_keep
+    # and parameter_static are already resident as .lzc files; the other pause files are
+    # small and use the packed disc copies.
+    ("icon_item_static_yar", 4096),
+    # Small files read on every area load (each a separate disc command: a seek on a real drive,
+    # ~0.1 s each with a struggling CD-R): the sky textures and palette (also re-read on every
+    # pause-menu close and sky change), the day text, the map (one ~2 KB piece per load) and the
+    # outdoor gameplay_field_keep. ~125 KB packed together.
+    ("d2_cloud_static", None),
+    ("d2_fine_static", None),
+    ("d2_fine_pal_static", None),
+    ("week_static", None),
+    ("map_grand_static", 2048),
+    ("gameplay_field_keep", None),
 ]
 
 MINMATCH = 4

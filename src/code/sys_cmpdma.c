@@ -155,7 +155,11 @@ void CmpDma_Decompress(uintptr_t romStart, size_t size, void* dst) {
        native-endian offset table, so a member is a plain copy. Members are already padded
        to 16 bytes, which is where Yaz0 would leave gYaz0DecompressDstEnd. */
     if (size != 0) {
+        extern void DcDisc_ExactReads(int on);
+
+        DcDisc_ExactReads(1); /* one member: no read-ahead */
         DmaMgr_DmaRomToRam(romStart, dst, size);
+        DcDisc_ExactReads(0);
     }
     gYaz0DecompressDstEnd = (u8*)dst + size;
 #else

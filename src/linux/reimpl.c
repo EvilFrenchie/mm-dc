@@ -54,6 +54,8 @@ typedef struct {
     u32 size;
 } DcDiscFile;
 
+#include "dreamcast/dc_lz4.h"
+
 #define DCDISC_BOUNCE_SECTORS 16
 static u8 __attribute__((aligned(32))) sDiscBounce[DCDISC_BOUNCE_SECTORS * 2048];
 static DcDiscFile* sDiscIndex = NULL;
@@ -206,6 +208,14 @@ static void DcDisc_StartKeepAlive(u32 firstSector) {
    sectors. A bounce read now fills the whole buffer (up to the end of the file), and later
    chunks inside it are copied from RAM. Callers hold sDmaLock, like every sDiscBounce user. */
 static u32 sBounceSec, sBounceCount;
+
+/* Archive members (HUD item icons, map pieces) are 2-4 KB at scattered offsets: reading
+   ahead to fill the 32 KB buffer cost ~15 ms each (Flycast) and was rarely used. While
+   on, reads by the calling thread fetch only the sectors asked for (sys_cmpdma.c). */
+static kthread_t* volatile sDiscExactThread;
+void DcDisc_ExactReads(int on) {
+    sDiscExactThread = on ? thd_get_current() : NULL;
+}
 #ifdef DC_HITCH_LOG
 u32 gDcHitchDiscCmds;
 #endif
@@ -246,8 +256,11 @@ static int DcDisc_ReadRange(u32 sector, u32 offset, u8* dst, u32 len, u32 fileSi
             len -= n;
         } else {
             /* fill the buffer from `sec`, as far as the file goes; files over 1 MB are read at
-               random (the 6 MB ADPCM pool), so there only what was asked for */
-            u32 n = (fileSize > 0x100000) ? (skip + len + 2047) / 2048 : sector + fileSectors - sec;
+               random (the 6 MB ADPCM pool), and so are archive members (DcDisc_ExactReads),
+               so there only what was asked for */
+            u32 n = (fileSize > 0x100000 || (sDiscExactThread != NULL && thd_get_current() == sDiscExactThread))
+                        ? (skip + len + 2047) / 2048
+                        : sector + fileSectors - sec;
 
             if (n > DCDISC_BOUNCE_SECTORS) {
                 n = DCDISC_BOUNCE_SECTORS;
@@ -395,11 +408,133 @@ static void DcDisc_BuildIndex(void) {
     DcDisc_StartKeepAlive(base + 16);
 }
 
+/*
+ * Packed reads. pc_tools/dc_pack_disc.py writes <name>.lzd (chunked LZ4, about 55% of the
+ * size) next to most .bin files; a big read (a whole file, or most of one: the pause menu's
+ * icon archives) takes the .lzd instead when the whole .lzd is smaller than the range.
+ * It is read in one command into the tail of the destination and decoded chunk by chunk
+ * toward the front. Each chunk's packed data is copied to sDiscBounce before it is decoded,
+ * so decoding chunk k only has to stay clear of chunk k + 1's packed data; where it would
+ * not (near the end), all of the remaining packed data is copied aside at once. The packer
+ * only writes files for which that works; anything unexpected reads the rest from the .bin.
+ * Callers hold sDmaLock (sDiscBounce is the staging area, so its read-ahead is dropped).
+ */
+/* LZ4 chunk decode buffer, shared with the packed resident files (DcLzc_Read) */
+#define DCLZC_CHUNK_MAX 16384
+static u8 __attribute__((aligned(32))) sDcLzcBounce[DCLZC_CHUNK_MAX];
+static mutex_t sDcLzcLock = RECURSIVE_MUTEX_INITIALIZER;
+
+#define DCDISC_STAGE (30 * 1024) /* pc_tools/dc_pack_disc.py STAGE */
+#define DCDISC_PACK_MAX_CHUNKS 64
+#ifdef DC_HITCH_LOG
+u32 gDcDiscPackedReads, gDcDiscPackedSaved;
+#endif
+
+/* Reads [offset, offset + len) of the file. Used when the whole .lzd fits in that range: it
+   is read into the range's tail and the chunks the range touches are decoded, toward the
+   front; a chunk only partly inside the range is decoded aside and the part copied. For a
+   whole-file read the packer guarantees the in-place rule; for a smaller range the packed
+   data sits that much earlier, and the check below stages or falls back when needed. */
+static int DcDisc_ReadPacked(const DcDiscFile* f, const DcDiscFile* z, u32 offset, u8* dst, u32 len) {
+    u32 offs[DCDISC_PACK_MAX_CHUNKS + 1];
+    u32 sectors = (z->size + 2047) / 2048;
+    u32 bytes = sectors * 2048;
+    u32 end = offset + len;
+    u8* base;
+    u32 rel, hdr, chunk, n, k, last, staged = (u32)-1;
+    const u32* h;
+
+    if (bytes + 32 > len) {
+        return 0;
+    }
+    base = (u8*)(((uintptr_t)dst + len - bytes) & ~(uintptr_t)31);
+    rel = (u32)(base - dst);
+    sBounceCount = 0;
+    if (DcDisc_ReadRange(z->sector, 0, base, bytes, bytes) != 0) {
+        return 0;
+    }
+    h = (const u32*)base;
+    chunk = h[2];
+    n = h[3];
+    hdr = 16 + (n + 1) * 4;
+    if (memcmp(base, "LZC1", 4) != 0 || h[1] != f->size || chunk == 0 || chunk > DCLZC_CHUNK_MAX || n == 0 ||
+        n > DCDISC_PACK_MAX_CHUNKS || (n - 1) * chunk >= f->size || n * chunk < f->size || hdr > z->size ||
+        end > f->size) {
+        return 0;
+    }
+    memcpy(offs, h + 4, (n + 1) * 4);
+    if (offs[n] > z->size - hdr) {
+        return 0;
+    }
+    last = (end - 1) / chunk;
+    for (k = offset / chunk; k <= last; k++) {
+        u32 out = k * chunk; /* file offset of this chunk */
+        u32 csize = (out + chunk <= f->size) ? chunk : f->size - out;
+        u32 clen = offs[k + 1] - offs[k];
+        u32 from = (out > offset) ? out : offset;
+        u32 to = (out + csize < end) ? out + csize : end;
+        const u8* src;
+
+        if (offs[k + 1] < offs[k]) {
+            break;
+        }
+        if (staged != (u32)-1) {
+            src = sDiscBounce + (offs[k] - offs[staged]);
+        } else if (k < last && out + chunk - offset > rel + hdr + offs[k + 1]) {
+            /* this chunk would reach the next one's packed data: stage everything left */
+            if (offs[last + 1] - offs[k] > DCDISC_STAGE) {
+                break;
+            }
+            memcpy(sDiscBounce, base + hdr + offs[k], offs[last + 1] - offs[k]);
+            staged = k;
+            src = sDiscBounce;
+        } else {
+            if (clen > DCDISC_STAGE) {
+                break;
+            }
+            memcpy(sDiscBounce, base + hdr + offs[k], clen);
+            src = sDiscBounce;
+        }
+        if (from != out || to != out + csize) {
+            /* only part of this chunk is wanted: decode aside, copy the part */
+            int ok;
+
+            mutex_lock(&sDcLzcLock);
+            ok = (DcLz4_Decompress(src, clen, sDcLzcBounce, csize) == csize);
+            if (ok) {
+                memcpy(dst + (from - offset), sDcLzcBounce + (from - out), to - from);
+            }
+            mutex_unlock(&sDcLzcLock);
+            if (!ok) {
+                break;
+            }
+        } else if (DcLz4_Decompress(src, clen, dst + (out - offset), csize) != csize) {
+            break;
+        }
+    }
+    if (k <= last) {
+        /* unexpected: the rest comes from the .bin */
+        u32 from = (k * chunk > offset) ? k * chunk : offset;
+
+        printf("DCDISC: packed read of %u-byte file stopped at chunk %u, reading the rest\n", (unsigned)f->size,
+               (unsigned)k);
+        if (DcDisc_ReadRange(f->sector, from, dst + (from - offset), end - from, f->size) != 0) {
+            return -1;
+        }
+    }
+#ifdef DC_HITCH_LOG
+    gDcDiscPackedReads++;
+    gDcDiscPackedSaved += len - z->size;
+#endif
+    return 1;
+}
+
 /* Read [offset, offset + size) of assets_dc/<name><suffix> into dst, zero-filling past
    the end of the file. Returns 1 on success, 0 if the caller should use stdio. */
 static int DcDisc_Read(const char* name, const char* suffix, u32 offset, void* dst, u32 size) {
     const DcDiscFile* f;
     u32 avail;
+    int packed = 0;
 
     if (sDiscIndex == NULL || (f = DcDisc_Find(name, suffix)) == NULL) {
         return 0;
@@ -408,7 +543,22 @@ static int DcDisc_Read(const char* name, const char* suffix, u32 offset, void* d
     if (avail > size) {
         avail = size;
     }
-    if (avail > 0 && DcDisc_ReadRange(f->sector, offset, dst, avail, f->size) != 0) {
+#ifndef DC_DISC_NO_PACKED
+    /* big reads only: the whole .lzd must fit in the range (checked in DcDisc_ReadPacked) */
+    if (avail >= 8192 && strcmp(suffix, ".bin") == 0 &&
+        !(sBounceCount != 0 && f->sector + offset / 2048 >= sBounceSec &&
+          f->sector + (offset + avail - 1) / 2048 < sBounceSec + sBounceCount)) { /* not already read ahead */
+        const DcDiscFile* z = DcDisc_Find(name, ".lzd");
+        int r = (z != NULL && z->size + 2048 + 32 <= avail) ? DcDisc_ReadPacked(f, z, offset, dst, avail) : 0;
+
+        if (r < 0) {
+            printf("DCDISC: read error on %s%s, using stdio\n", name, suffix);
+            return 0;
+        }
+        packed = (r > 0);
+    }
+#endif
+    if (avail > 0 && !packed && DcDisc_ReadRange(f->sector, offset, dst, avail, f->size) != 0) {
         printf("DCDISC: read error on %s%s, using stdio\n", name, suffix);
         return 0;
     }
@@ -859,9 +1009,6 @@ static void DcAnim_Read(const DcResident* r, u32 offset, u8* dst, u32 size) {
  */
 #include "dreamcast/dc_lz4.h"
 
-#define DCLZC_CHUNK_MAX 16384
-static u8 __attribute__((aligned(32))) sDcLzcBounce[DCLZC_CHUNK_MAX];
-static mutex_t sDcLzcLock = RECURSIVE_MUTEX_INITIALIZER;
 
 static int DcLzc_Load(DcResident* r, const char* name) {
     s32 size = DcDisc_FileSize(name, ".lzc");
@@ -1288,6 +1435,9 @@ static s32 DmaMgr_DmaRomToRamUnlocked(uintptr_t rom, void* ram, size_t size) {
 }
 
 /* Called once per frame, before the frame's display list is processed. */
+#ifdef DC_HEAP_LOW
+u32 gDcHeapLowKB = 0xFFFFFFFFu;
+#endif
 void DcPerfHud_FrameBoundary(void) {
     u64 now = timer_us_gettime64();
 
@@ -1999,12 +2149,38 @@ void DmaMgr_WaitBackgroundIdle(void) {
    2026-12-16 to stop area-change freezes on a slow CD-R; on hardware it crashed scene setup
    right after Start, a scene file read while background loads were still landing. It is
    reverted until that is understood.) */
+/* A game-thread read must not race a background load into the same memory (the background
+   write would land after it). Only loads whose destination overlaps [ram, ram + size) are
+   waited for: waiting for every pending load made each per-frame read (Link's animations,
+   from RAM) stop the game until a mask or object finished loading -- ~0.25 s hitches on a
+   slow drive. Slots from sBgDone to sBgQueued are pending; only this thread adds slots, and
+   a slot is not reused before it is delivered. */
+static int DmaMgr_BackgroundOverlaps(const void* ram, size_t size) {
+    uintptr_t a = (uintptr_t)ram, b = a + size;
+    u32 i;
+
+    for (i = sBgDone; i != sBgQueued; i++) {
+        const DcBgLoad* load = &sBgLoads[i % DC_BG_MAX];
+        uintptr_t la = (uintptr_t)load->ram, lb = la + load->size;
+
+        if (a < lb && la < b) {
+            return 1;
+        }
+    }
+    return 0;
+}
 static void DmaMgr_WaitBackgroundWrites(const void* ram, size_t size) {
+#ifdef DC_BG_WAIT_ALL
     (void)ram;
     (void)size;
     while (sBgStarted > 0 && sBgDone != sBgQueued && thd_get_current() != NULL) {
         thd_sleep(1);
     }
+#else
+    while (sBgStarted > 0 && sBgDone != sBgQueued && thd_get_current() != NULL && DmaMgr_BackgroundOverlaps(ram, size)) {
+        thd_sleep(1);
+    }
+#endif
 }
 
 s32 DmaMgr_RequestSync(void* ram, uintptr_t vrom, size_t size) {

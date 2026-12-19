@@ -7661,9 +7661,16 @@ void func_80838830(Player* this, s16 objectId) {
     if (objectId != OBJECT_INVALID) {
         this->giObjectLoading = true;
         osCreateMesgQueue(&this->giObjectLoadQueue, &this->giObjectLoadMsg, 1);
+#ifdef __DREAMCAST__
+        /* background loader: the held item is drawn once giObjectLoading clears (polled), as on N64 */
+        DmaMgr_RequestBackground(&this->giObjectDmaRequest, this->giObjectSegment, gObjectTable[objectId].vromStart,
+                                 gObjectTable[objectId].vromEnd - gObjectTable[objectId].vromStart,
+                                 &this->giObjectLoadQueue, NULL);
+#else
         DmaMgr_RequestAsync(&this->giObjectDmaRequest, this->giObjectSegment, gObjectTable[objectId].vromStart,
                             gObjectTable[objectId].vromEnd - gObjectTable[objectId].vromStart, 0,
                             &this->giObjectLoadQueue, NULL);
+#endif
     }
 }
 

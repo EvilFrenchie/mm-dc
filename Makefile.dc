@@ -270,13 +270,26 @@ PROF_SYMS := assets_dc/prof_syms.bin
 $(PROF_SYMS): $(TARGET) pc_tools/dc_prof_syms.py
 	$(PYTHON) pc_tools/dc_prof_syms.py $(TARGET) $@ $(KOS_CC_BASE)/bin/$(KOS_CC_PREFIX)-nm
 
-$(CDI): $(TARGET) $(ANIM_PACKED) $(LZC_PACKED) $(PROF_SYMS)
+# Pause-menu icons and small per-area-load files kept resident in RAM (src/linux/reimpl.c PauseCache_*)
+PAUSE_CACHE := assets_dc/pausecache.bin
+PAUSE_CACHE_FILES := $(addprefix assets_dc/,icon_item_static_yar.bin d2_cloud_static.bin d2_fine_static.bin \
+	d2_fine_pal_static.bin week_static.bin map_grand_static.bin gameplay_field_keep.bin)
+$(PAUSE_CACHE): $(PAUSE_CACHE_FILES) tools/mk_pausecache.py
+	$(PYTHON) tools/mk_pausecache.py assets_dc $@
+
+# Packed disc copies (<name>.lzd) for whole-file reads (src/linux/reimpl.c DcDisc_ReadPacked);
+# the script only repacks files whose .bin changed.
+PACK_DISC = $(PYTHON) pc_tools/dc_pack_disc.py assets_dc
+
+$(CDI): $(TARGET) $(ANIM_PACKED) $(LZC_PACKED) $(PROF_SYMS) $(PAUSE_CACHE)
 	rm -f $@
+	$(PACK_DISC)
 	mkdcdisc -a "$(DISC_AUTHOR)" -n "$(DISC_NAME)" -d assets_dc -e $(TARGET) -o $@
 
 # -N: no data-track padding (small image for ODEs / emulators; not for CD-R)
-$(CDI_ODE): $(TARGET) $(ANIM_PACKED) $(LZC_PACKED) $(PROF_SYMS)
+$(CDI_ODE): $(TARGET) $(ANIM_PACKED) $(LZC_PACKED) $(PROF_SYMS) $(PAUSE_CACHE)
 	rm -f $@
+	$(PACK_DISC)
 	mkdcdisc -a "$(DISC_AUTHOR)" -n "$(DISC_NAME)" -d assets_dc -e $(TARGET) -o $@ -N
 
 clean-disc:

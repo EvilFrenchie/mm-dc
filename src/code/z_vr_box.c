@@ -310,6 +310,18 @@ void Skybox_Reload(PlayState* play, SkyboxContext* skyboxCtx, s16 skyboxId) {
             osRecvMesg(&skyboxCtx->loadQueue, NULL, OS_MESG_BLOCK);
             osCreateMesgQueue(&skyboxCtx->loadQueue, skyboxCtx->loadMsg, ARRAY_COUNT(skyboxCtx->loadMsg));
 
+#ifdef __DREAMCAST__
+            /* DC: both halves often use the same sky (two cloudy ones on every pause-menu close
+               in Clock Town): copy it instead of a second 48 KB disc read */
+            if ((play->envCtx.skybox1Index == 0) == (play->envCtx.skybox2Index == 0)) {
+                extern void gfx_texture_cache_invalidate_range(void* addr, size_t size);
+
+                size = (play->envCtx.skybox1Index == 0) ? SEGMENT_ROM_SIZE(d2_fine_static)
+                                                        : SEGMENT_ROM_SIZE(d2_cloud_static);
+                memcpy(skyboxCtx->staticSegments[1], skyboxCtx->staticSegments[0], size);
+                gfx_texture_cache_invalidate_range(skyboxCtx->staticSegments[1], size);
+            } else
+#endif
             if (play->envCtx.skybox2Index == 0) {
                 // Send a DMA request for the clear sky texture
                 size = SEGMENT_ROM_SIZE(d2_fine_static);
@@ -324,6 +336,9 @@ void Skybox_Reload(PlayState* play, SkyboxContext* skyboxCtx, s16 skyboxId) {
                                     SEGMENT_ROM_START(d2_cloud_static), size, 0, &skyboxCtx->loadQueue, NULL);
             }
 
+#ifdef __DREAMCAST__
+            if ((play->envCtx.skybox1Index == 0) != (play->envCtx.skybox2Index == 0))
+#endif
             osRecvMesg(&skyboxCtx->loadQueue, NULL, OS_MESG_BLOCK);
             osCreateMesgQueue(&skyboxCtx->loadQueue, skyboxCtx->loadMsg, ARRAY_COUNT(skyboxCtx->loadMsg));
 

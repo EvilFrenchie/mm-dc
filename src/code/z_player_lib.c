@@ -206,9 +206,17 @@ void func_801229FC(Player* player) {
         s16 objectId = sMaskObjectIds[(u8)player->maskId - 1];
 
         osCreateMesgQueue(&player->maskObjectLoadQueue, &player->maskObjectLoadMsg, 1);
+#ifdef __DREAMCAST__
+        /* background loader: the mask shows once loaded (state 2 polls), as on N64, instead of the
+           game stopping for the disc read (~0.1-0.3 s on a real drive) when a mask goes on */
+        DmaMgr_RequestBackground(&player->maskDmaRequest, player->maskObjectSegment, gObjectTable[objectId].vromStart,
+                                 gObjectTable[objectId].vromEnd - gObjectTable[objectId].vromStart,
+                                 &player->maskObjectLoadQueue, NULL);
+#else
         DmaMgr_RequestAsync(&player->maskDmaRequest, player->maskObjectSegment, gObjectTable[objectId].vromStart,
                             gObjectTable[objectId].vromEnd - gObjectTable[objectId].vromStart, 0,
                             &player->maskObjectLoadQueue, NULL);
+#endif
         player->maskObjectLoadState++;
     } else if (player->maskObjectLoadState == 2) {
         if (osRecvMesg(&player->maskObjectLoadQueue, NULL, OS_MESG_NOBLOCK) == 0) {

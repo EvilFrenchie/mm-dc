@@ -9397,6 +9397,17 @@ void pc_process_displaylist(Gfx* dl) {
 #ifdef DC_PERF_HUD
     extern void DcPerfHud_FrameBoundary(void);
     DcPerfHud_FrameBoundary();
+#ifdef DC_HEAP_LOW
+    {
+        /* test: lowest free RAM seen (printed with the HEAP line), for sizing RAM caches */
+        extern void* sbrk(intptr_t);
+        extern u32 gDcHeapLowKB;
+        struct mallinfo mi = mallinfo();
+        u32 kb = (u32)((0x8D000000u - 0x10000u - (uintptr_t)sbrk(0) + mi.fordblks) / 1024);
+
+        if (kb < gDcHeapLowKB) gDcHeapLowKB = kb;
+    }
+#endif
 #endif
     if (check_exit()) {
         printf("Exiting...\n");
@@ -9816,7 +9827,10 @@ void pc_process_displaylist(Gfx* dl) {
             extern int gDcHitchSegN;
             if (periodMs >= 200) {
                 extern u32 gDcHitchDiscCmds;
-                HITCH_PRINTF("  disc commands %u\n", (unsigned)gDcHitchDiscCmds);
+                extern u32 gDcDiscPackedReads, gDcDiscPackedSaved;
+                HITCH_PRINTF("  disc commands %u, packed reads %u saved %u KB\n", (unsigned)gDcHitchDiscCmds,
+                             (unsigned)gDcDiscPackedReads, (unsigned)(gDcDiscPackedSaved / 1024));
+                gDcDiscPackedReads = gDcDiscPackedSaved = 0;
                 for (int k = 0; k < gDcHitchSegN; k++) {
                     if (gDcHitchSegUs[k] >= 10000) {
                         HITCH_PRINTF("  disc %-28s %4u ms %5u KB\n", gDcHitchSegName[k], (unsigned)(gDcHitchSegUs[k] / 1000),
@@ -9894,6 +9908,12 @@ void pc_process_displaylist(Gfx* dl) {
             printf("HEAP: free %u KB (top %u KB + chunks %u KB)\n",
                    (unsigned)((0x8D000000u - 0x10000u - (uintptr_t)sbrk(0) + mi.fordblks) / 1024),
                    (unsigned)((0x8D000000u - 0x10000u - (uintptr_t)sbrk(0)) / 1024), (unsigned)(mi.fordblks / 1024));
+#ifdef DC_HEAP_LOW
+            {
+                extern u32 gDcHeapLowKB;
+                printf("HEAPLOW %u KB\n", (unsigned)gDcHeapLowKB);
+            }
+#endif
         }
 #endif
 #if WALK_STATS
