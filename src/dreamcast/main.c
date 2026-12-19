@@ -2135,7 +2135,14 @@ static u32 prod_key_now(u32* famOut) {
     }
     for (int i = 0; i < n; i++) {
         h = (h ^ w[i]) * 16777619u;
-        if (i != 3 && i != 8) hf = (hf ^ w[i]) * 16777619u; /* skip uls|ult of both tiles */
+        /* the family skips uls|ult of both tiles and the per-frame colour inputs (prim LOD
+           fraction, prim/env constant): the title card's six flame cells cycle their colours
+           every frame and re-baked all six each frame (issue #1); -DDC_PROD_FAM_COLOR: as before */
+#ifdef DC_PROD_FAM_COLOR
+        if (i != 3 && i != 8) hf = (hf ^ w[i]) * 16777619u;
+#else
+        if (i != 3 && i != 8 && i != 12 && i != 15) hf = (hf ^ w[i]) * 16777619u;
+#endif
     }
     *famOut = hf | 1;
     return h | 1;
@@ -2529,6 +2536,8 @@ static TextureCacheEntry* product_texture(void) {
     ProdSlot* victim = NULL;
     ProdSlot* victimLarge = NULL;
     ProdSlot* recent = NULL;
+    ProdSlot* older = NULL; /* the family's latest bake, however old */
+    static u32 sRefreshFrame, sRefreshN;
 
     if (prod_mul_ok()) {
         sProdMulPass = 1;
@@ -2553,6 +2562,7 @@ static TextureCacheEntry* product_texture(void) {
         }
         if (p->key && p->fam == fam && p->bakeFrame + 3u > frame && (!recent || p->bakeFrame > recent->bakeFrame))
             recent = p;
+        if (p->key && p->fam == fam && (!older || p->bakeFrame > older->bakeFrame)) older = p;
         if (p->key && p->lastFrame + (large ? 1200u : 120u) < frame) p->key = 0; /* idle: let the source change under it */
         /* Reusable once the PVR is done with it: not drawn in the last two frames (large: 600). */
         if (p->bytes == 0 || p->lastFrame + 2u < frame) {
@@ -2569,7 +2579,17 @@ static TextureCacheEntry* product_texture(void) {
         recent = NULL;
     }
     /* A scrolling texture (the opening's spotlights scroll tile 1 every frame) re-bakes
-       at most every third frame; in between the latest bake is drawn. */
+       at most every third frame; in between the latest bake is drawn. Re-bakes of a family
+       already drawn are also capped at two a frame, so several cells that bake together
+       (the title card's six flames) spread over frames instead of stacking in one. */
+    if (!recent && older && !upgrade) {
+        if (sRefreshFrame != frame) {
+            sRefreshFrame = frame;
+            sRefreshN = 0;
+        }
+        if (sRefreshN >= 2) recent = older;
+        else sRefreshN++;
+    }
     if (recent) {
         recent->lastFrame = frame;
         return &recent->e;
