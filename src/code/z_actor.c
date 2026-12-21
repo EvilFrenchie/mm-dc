@@ -3200,6 +3200,9 @@ void Actor_DrawAll(PlayState* play, ActorContext* actorCtx) {
             }
 
             actor->isDrawn = false;
+#ifdef DC_HORSE_LOG
+            Gfx* sDcHorseOpa = POLY_OPA_DISP;
+#endif
             if ((actor->init == NULL) && (actor->draw != NULL) && (actor->flags & drawActorFlagsMask)) {
                 if ((actor->flags & ACTOR_FLAG_REACT_TO_LENS) &&
                     ((play->roomCtx.curRoom.lensMode == LENS_MODE_SHOW_ACTORS) ||
@@ -3210,6 +3213,12 @@ void Actor_DrawAll(PlayState* play, ActorContext* actorCtx) {
                     Actor_Draw(play, actor);
                 }
             }
+#ifdef DC_HORSE_LOG
+            if (actor->id == ACTOR_EN_HORSE) {
+                extern void DcHorseLog(PlayState * play, Actor * actor, s32 opaBytes);
+                DcHorseLog(play, actor, (s32)((u8*)POLY_OPA_DISP - (u8*)sDcHorseOpa));
+            }
+#endif
 
             actor = actor->next;
         }

@@ -7109,6 +7109,10 @@ static DC_TRI_SECTION void emit_triangle_n64(LoadedVertex* v0, LoadedVertex* v1,
    - it is ruled out for good if it changes the matrix or calls another list, if one of its
      triangles uses a vertex it didn't load, or if a triangle elsewhere uses one it loaded
      (skinned skeletons share vertices between limbs this way);
+   - it is ruled out for good if its vertices are rewritten: its first G_VTX reads from another
+     address, or that address's first vertex has moved (z_skin.c builds skinned bodies, Epona's,
+     in world space every frame into two buffers it swaps; a box learned from them went stale
+     as she moved and her body was skipped every other frame: the opening's horse flicker);
    - after two clean visible walks, a list whose box is wholly outside one clip plane under
      the current matrix is walked for its state only: G_VTX and triangles are skipped.
    A triangle that later touches a skipped list's vertex slots is dropped and the list is
@@ -7130,6 +7134,7 @@ typedef struct DlCull {
     uintptr_t dl;        /* key: resolved address of the list */
     u32 sig0, sig1;      /* its first command */
     uintptr_t vtx0;      /* resolved source of its first G_VTX */
+    s16 v0[3];           /* that source's first vertex when learned (rewritten vertices) */
     float mn[3], mx[3];  /* model-space bounds of every vertex it loads */
     u16 firstVtx;        /* command index of that G_VTX */
     u8 state;            /* 0 learning, 1 cullable, 2 never */
@@ -7211,6 +7216,14 @@ static void dlcull_learn_vtx(DlCull* e, int cmdIndex, u32 w0, u32 w1) {
         e->hasVtx = 1;
         e->firstVtx = (u16)cmdIndex;
         e->vtx0 = (uintptr_t)src;
+        e->v0[0] = src[0].v.ob[0];
+        e->v0[1] = src[0].v.ob[1];
+        e->v0[2] = src[0].v.ob[2];
+    } else if (cmdIndex == e->firstVtx &&
+               ((uintptr_t)src != e->vtx0 || src[0].v.ob[0] != e->v0[0] || src[0].v.ob[1] != e->v0[1] ||
+                src[0].v.ob[2] != e->v0[2])) {
+        dlcull_never(e); /* vertices rewritten between walks (skinned body): no fixed box */
+        return;
     }
     for (int i = 0; i < n; i++) {
         const float x = src[i].v.ob[0], y = src[i].v.ob[1], z = src[i].v.ob[2];
@@ -7223,10 +7236,16 @@ static void dlcull_learn_vtx(DlCull* e, int cmdIndex, u32 w0, u32 w1) {
     }
 }
 /* Is the cullable list wholly outside one clip plane under the current matrix? */
-static int dlcull_offscreen(const DlCull* e, Gfx* dl) {
+static int dlcull_offscreen(DlCull* e, Gfx* dl) {
     if (sIsOrtho || sPauseMenuNear || sPauseUINear) return 0;
     const u32 vw0 = dl[e->firstVtx].words.w0;
-    if (((vw0 >> 24) & 0xFF) != G_VTX || (uintptr_t)pc_resolve_addr(dl[e->firstVtx].words.w1) != e->vtx0) return 0;
+    if (((vw0 >> 24) & 0xFF) != G_VTX) return 0;
+    const Vtx* src = (const Vtx*)pc_resolve_addr(dl[e->firstVtx].words.w1);
+    if ((uintptr_t)src != e->vtx0 || src[0].v.ob[0] != e->v0[0] || src[0].v.ob[1] != e->v0[1] ||
+        src[0].v.ob[2] != e->v0[2]) {
+        dlcull_never(e); /* its vertices are rewritten: the learned box can't be trusted */
+        return 0;
+    }
     const float* m = (const float*)rsp.MP_matrix; /* column-major, as FTRV uses it */
     u8 andCode = 0x7F;
     for (int c = 0; c < 8 && andCode; c++) {
@@ -8581,6 +8600,10 @@ static void walk_dl(Gfx* dl, int depth) {
 #endif
     walk_dl_cull(dl, depth);
 }
+#ifdef DC_HORSE_LOG
+int gDcHorseBracket;
+static u32 sHorseDls, sHorseSkipped, sHorseLearning, sHorseNever, sHorseSrcMiss;
+#endif
 static void walk_dl_cull(Gfx* dl, int depth) {
 #if DC_AUTOCULL
     if (!dl || ((uintptr_t)dl & 3) != 0 || sDlSkipGeo) { /* inside a skipped list: no learning */
@@ -8589,7 +8612,18 @@ static void walk_dl_cull(Gfx* dl, int depth) {
     }
     DlCull* const e = dlcull_entry(dl);
     DlCull* const saved = sDlCur;
+#ifdef DC_HORSE_LOG
+    if (gDcHorseBracket && e) {
+        sHorseDls++;
+        if (e->state == 0) sHorseLearning++;
+        if (e->state == 2) sHorseNever++;
+        if (e->state == 1 && !e->hasMtx && (uintptr_t)pc_resolve_addr(dl[e->firstVtx].words.w1) != e->vtx0) sHorseSrcMiss++;
+    }
+#endif
     if (e && e->state == 1 && (e->hasMtx ? dlcull_mtx_offscreen(dl) : dlcull_offscreen(e, dl))) {
+#ifdef DC_HORSE_LOG
+        if (gDcHorseBracket) sHorseSkipped++;
+#endif
 #ifdef DC_PROFILE
         sDlCullSkipped++;
 #endif
@@ -8710,6 +8744,11 @@ static void walk_dl_body(Gfx* dl, int depth) {
                     sPvrColDirty = 1;
                     sPvrNeedHeader = 1;
                 }
+#ifdef DC_HORSE_LOG
+            } else if (w1 == 0x48525331u || w1 == 0x48525330u) {
+                extern int gDcHorseBracket;
+                gDcHorseBracket = (w1 == 0x48525331u);
+#endif
             } else if (w1 == 0x53545231u || w1 == 0x53545230u) {
                 /* 'STR1' / 'STR0': night-sky stars bracket (see sStarBracket) */
                 flush_triangles();
@@ -9579,6 +9618,12 @@ void pc_process_displaylist(Gfx* dl) {
     uint64_t _tFlush1 = timer_ns_gettime64();
     sFrameFlushNs += _tFlush1 - _tWalk1;   /* list-finalize + TR/PT flushes (CPU submit) */
 #if DC_AUTOCULL
+#ifdef DC_HORSE_LOG
+    if (sHorseDls) printf("HCULL dls%u skipped%u learning%u never%u srcmiss%u clr%u\n", (unsigned)sHorseDls, (unsigned)sHorseSkipped,
+                          (unsigned)sHorseLearning, (unsigned)sHorseNever, (unsigned)sHorseSrcMiss, (unsigned)sDlCullClearFrame);
+    sHorseDls = sHorseSkipped = sHorseLearning = sHorseNever = sHorseSrcMiss = 0;
+    gDcHorseBracket = 0;
+#endif
     sDlCur = NULL;
     sDlSkipGeo = 0;
     if (++sDlCullClearFrame >= 600) {

@@ -4702,6 +4702,13 @@ void EnHorse_Draw(Actor* thisx, PlayState* play) {
 
     if (!(this->stateFlags & ENHORSE_INACTIVE) && (this->actor.update != func_8087D540)) {
         Gfx_SetupDL25_Opa(play->state.gfxCtx);
+#ifdef DC_HORSE_LOG
+        OPEN_DISPS(play->state.gfxCtx);
+        POLY_OPA_DISP->words.w0 = 0x424C4E44u; /* 'BLND' 'HRS1': horse bracket for the DC renderer log */
+        POLY_OPA_DISP->words.w1 = 0x48525331u;
+        POLY_OPA_DISP++;
+        CLOSE_DISPS(play->state.gfxCtx);
+#endif
         this->stateFlags |= ENHORSE_DRAW;
         if (!(this->unk_1EC & 1)) {
             if (this->stateFlags & ENHORSE_JUMPING) {
@@ -4722,5 +4729,26 @@ void EnHorse_Draw(Actor* thisx, PlayState* play) {
         if (this->postDrawFunc != NULL) {
             this->postDrawFunc(this, play);
         }
+#ifdef DC_HORSE_LOG
+        OPEN_DISPS(play->state.gfxCtx);
+        POLY_OPA_DISP->words.w0 = 0x424C4E44u;
+        POLY_OPA_DISP->words.w1 = 0x48525330u; /* 'HRS0' */
+        POLY_OPA_DISP++;
+        CLOSE_DISPS(play->state.gfxCtx);
+#endif
     }
 }
+
+#ifdef DC_HORSE_LOG
+#include <stdio.h>
+/* -DDC_HORSE_LOG: one serial line per frame per horse: is it drawn, and if not, why */
+void DcHorseLog(PlayState* play, Actor* actor, s32 opaBytes) {
+    EnHorse* this = (EnHorse*)actor;
+    printf("HORSE f%u cs%d flags%08x cull%d drawn%d opa%d st%08x u1EC%x upd%d proj(%d,%d,%d) w%d pos(%d,%d,%d) skin%p\n",
+           (unsigned)play->gameplayFrames, play->csCtx.state, (unsigned)actor->flags,
+           (actor->flags & ACTOR_FLAG_INSIDE_CULLING_VOLUME) != 0, actor->isDrawn, (int)opaBytes,
+           (unsigned)this->stateFlags, (unsigned)this->unk_1EC, actor->update == func_8087D540,
+           (int)actor->projectedPos.x, (int)actor->projectedPos.y, (int)actor->projectedPos.z, (int)actor->projectedW,
+           (int)actor->world.pos.x, (int)actor->world.pos.y, (int)actor->world.pos.z, (void*)this->skin.vtxTable);
+}
+#endif
