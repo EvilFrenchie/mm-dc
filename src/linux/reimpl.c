@@ -2170,7 +2170,11 @@ static int DmaMgr_BackgroundOverlaps(const void* ram, size_t size) {
     return 0;
 }
 static void DmaMgr_WaitBackgroundWrites(const void* ram, size_t size) {
-#ifdef DC_BG_WAIT_ALL
+/* Waiting only for overlapping loads (-DDC_BG_WAIT_OVERLAP) let loads stay in flight across
+   frames, and the opening then rebooted the console silently just after Link falls down the
+   hole (2026-12-20, bisected to ca3a475b9; cause not found yet). Every game-thread read waits
+   for all pending loads again, as before ca3a475b9. */
+#ifndef DC_BG_WAIT_OVERLAP
     (void)ram;
     (void)size;
     while (sBgStarted > 0 && sBgDone != sBgQueued && thd_get_current() != NULL) {
