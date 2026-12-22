@@ -1804,8 +1804,14 @@ static int AudioRom_LoadSegment(const char* name, uintptr_t vromStart, uintptr_t
 volatile u32 gDcHitchAudioUs, gDcHitchAudioMaxUs, gDcHitchAudioDiscUs, gDcHitchAudioDiscN;
 #endif
 
+#ifdef DC_PERF
+volatile u32 gDcAudReads, gDcAudBytes, gDcAudUs;
+#endif
 int DcAudio_ReadPool(u32 offset, void* dst, u32 len) {
     int ok;
+#ifdef DC_PERF
+    const u64 tPerf0 = timer_us_gettime64();
+#endif
 #ifdef DC_HITCH_LOG
     u64 t0 = timer_us_gettime64();
 #endif
@@ -1828,6 +1834,11 @@ int DcAudio_ReadPool(u32 offset, void* dst, u32 len) {
 #ifdef DC_HITCH_LOG
     gDcHitchAudioDiscUs += (u32)(timer_us_gettime64() - t0);
     gDcHitchAudioDiscN++;
+#endif
+#ifdef DC_PERF
+    gDcAudReads++;
+    gDcAudBytes += len;
+    gDcAudUs += (u32)(timer_us_gettime64() - tPerf0);
 #endif
     return ok;
 }
@@ -2292,6 +2303,12 @@ void PC_UpdateInput(void) {
                                    (unsigned)sScript[k].buttons, (unsigned)sScript[k].length);
                     }
                 }
+#ifdef DC_TEST_STATESKIP
+                {
+                    extern u32 gDcTestPollNow;
+                    gDcTestPollNow = sPoll;
+                }
+#endif
                 sPoll++;
             }
 #endif

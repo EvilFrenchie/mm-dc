@@ -80,6 +80,19 @@ DC_TA(0) DC_TA(1) DC_TA(2) DC_TA(3) DC_TA(4) DC_TA(5) DC_TA(6) DC_TA(7) DC_TA(8)
 /* title -> file select, then stay (to see which files exist) */
 { 260, 2, CONT_START },
 { 300, 2, CONT_START },
+#elif defined(DC_TEST_TOWERVIEW)
+/* South Clock Town where the user saw ~13 fps on hardware (pause readout 2026-12-21: LINK -348 0 -41
+   YFE76): use with -DDC_TEST_ENTRANCE=0xD800 -DDC_TEST_PLACE_AT=280 -DDC_TEST_PLACE_X=-348
+   -DDC_TEST_PLACE_Y=0 -DDC_TEST_PLACE_Z=-41 -DDC_TEST_PLACE_YAW=0xFE76 -DDC_TEST_PLACE2_AT=900
+   -DDC_TEST_PLACE2_YAW=0x7E76. Link stands with the camera behind him (Z) facing the user's way for
+   30 s, then is turned round (toward the clock tower) and stands 30 s more. Walking off took him
+   out of the area. 0x20000000 = L trigger (Z). */
+{ 300, 6, 0x20000000 },
+#ifdef DC_PROFPAUSE_AT /* optional pause for the dc_prof.c summary (use 880: the end of the first view) */
+{ DC_PROFPAUSE_AT, 2, CONT_START },
+#else
+{ 910, 6, 0x20000000 },
+#endif
 #elif defined(DC_TEST_WALKAROUND)
 /* use with -DDC_TEST_ENTRANCE: ~60 s of walking in different directions (up/right/down/left
    stick bits), to exercise streaming, culling and camera movement in one area */

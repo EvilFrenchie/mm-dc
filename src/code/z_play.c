@@ -2000,6 +2000,37 @@ static void Play_DcDebugInfo(PlayState* this) {
 void Play_Main(GameState* thisx) {
     static Input* prevInput = NULL;
     PlayState* this = (PlayState*)thisx;
+#ifdef DC_TEST_PLACE_AT
+    {
+        /* test: put Link at DC_TEST_PLACE_X/Y/Z facing DC_TEST_PLACE_YAW at play frame
+           DC_TEST_PLACE_AT, so scripted routes start from a known spot */
+        static u32 sPlaceFrame;
+
+        if (++sPlaceFrame == DC_TEST_PLACE_AT) {
+            Player* player = GET_PLAYER(this);
+
+            player->actor.world.pos.x = DC_TEST_PLACE_X;
+            player->actor.world.pos.y = DC_TEST_PLACE_Y;
+            player->actor.world.pos.z = DC_TEST_PLACE_Z;
+            player->actor.prevPos = player->actor.world.pos;
+            player->actor.shape.rot.y = player->actor.world.rot.y = player->yaw = (s16)DC_TEST_PLACE_YAW;
+            printf("TESTPLACE frame %u at %d %d %d yaw %04X\n", (unsigned)sPlaceFrame, (int)DC_TEST_PLACE_X,
+                   (int)DC_TEST_PLACE_Y, (int)DC_TEST_PLACE_Z, (unsigned)(u16)DC_TEST_PLACE_YAW);
+        }
+#ifdef DC_TEST_PLACE2_AT
+        /* a second facing at the same spot (DC_TEST_PLACE2_YAW) later in the run */
+        if (sPlaceFrame == DC_TEST_PLACE2_AT) {
+            Player* player = GET_PLAYER(this);
+
+            player->actor.world.pos.x = DC_TEST_PLACE_X;
+            player->actor.world.pos.z = DC_TEST_PLACE_Z;
+            player->actor.prevPos = player->actor.world.pos;
+            player->actor.shape.rot.y = player->actor.world.rot.y = player->yaw = (s16)DC_TEST_PLACE2_YAW;
+            printf("TESTPLACE frame %u yaw %04X\n", (unsigned)sPlaceFrame, (unsigned)(u16)DC_TEST_PLACE2_YAW);
+        }
+#endif
+    }
+#endif
 #ifdef DC_TEST_FREEZE_AT
     gDcTestPlayFrames++;
 #endif

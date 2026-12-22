@@ -193,6 +193,10 @@ static uint64_t sWalkCombineNs = 0, sWalkOmodeNs = 0, sWalkTexNs = 0;
 static u32 sTlutCalls = 0, sTlutRedundant = 0;
 static u16 __attribute__((aligned(8))) sLastTlutRaw[256];
 static int sLastTlutOffset = -1, sLastTlutCount = -1, sLastTlutType = -1;
+#ifdef DC_EMIT_STATS
+extern u32 gDcEs[32], gDcEsHdr, gDcEsRebuild, gDcEsEvc; /* defined near tri_draw_invisible */
+extern u32 gDcEsPairs, gDcEsPairsFast, gDcEsPairsQuad;
+#endif
 /* WALK_STATS 0 = scaffolding dormant: TIMED runs the call WITHOUT the 2 timer
    reads, and the detailed per-frame perf report is skipped (the FPS line stays).
    Set to 1 to re-enable the full walk-internals/loadtlut/emit/cpu breakdown. */
@@ -687,6 +691,23 @@ static u8 sShadeAdd = 0;
 
 float sPrimColor[4] = { 1, 1, 1, 1 };
 static float sEnvColor[4] = { 1, 1, 1, 1 };
+/* Raw words of the colour/combine commands in force, for skipping exact repeats (DC_NO_REDUN_SKIP
+   turns that off). Anything else that writes the colours or the mode must clear these. */
+#ifndef DC_REDUN_NO_OML /* test switches: turn one kind of repeat-skip off */
+#define DC_REDUN_NO_OML 0
+#endif
+#ifndef DC_REDUN_NO_COL
+#define DC_REDUN_NO_COL 0
+#endif
+#ifndef DC_REDUN_NO_CC
+#define DC_REDUN_NO_CC 0
+#endif
+static u64 sPrimKey = ~0ull, sEnvKey = ~0ull; /* (lod << 32) | colour; ~0 matches no command */
+static u8 sCombineValid, sCombSame;
+/* other modes L/H as of othermode_l_apply's last full run (sOmlApplied): everything it derives
+   (blend, fog mode, depth, offset) depends on these two words only */
+static u8 sOmlApplied;
+static u32 sOmlAppliedL, sOmlAppliedH;
 static float sPrimLodFrac = 0.0f;  // from gDPSetPrimColor lodfrac parameter
 
 static DC_HOT struct {
@@ -1779,6 +1800,12 @@ static void recolor_texels(u16* t, u32 n, u32 pvrFmt) {
     float A[3], D[3];
 
     gDcRecolorBakes++;
+#ifdef DC_REC_TRACE
+    if (sDbgFrameNo >= 700 && sDbgFrameNo < 720)
+        printf("RECTRACE texels f%u n %u tex %08X A %.3f %.3f %.3f B %.3f %.3f %.3f\n", (unsigned)sDbgFrameNo, (unsigned)n,
+               (unsigned)sTiles[0].texAddr, (double)sRecolorA[0], (double)sRecolorA[1], (double)sRecolorA[2],
+               (double)sRecolorB[0], (double)sRecolorB[1], (double)sRecolorB[2]);
+#endif
 #ifdef DC_CC_TRACE
     if (gDcRecolorBakes < 300)
         printf("RECOLOR f%u mode %d n %u A %.2f %.2f %.2f B %.2f %.2f %.2f tex %08X comb %08X%08X\n", (unsigned)sDbgFrameNo,
@@ -2240,17 +2267,19 @@ static int prod_decode(int t, u8* out) {
     }
     convert_texels(sProdRaw, sProdTex, d->fmt, d->siz, d->palette, count);
     pf = pvr_tex_fmt_for(d->fmt, d->siz);
-    for (u32 k = 0; k < count; k++) {
-        u16 v = sProdTex[k];
-        u8* o = out + k * 4;
-
-        if (pf == PVR_TXRFMT_ARGB4444) {
-            o[0] = ((v >> 8) & 15) * 17; o[1] = ((v >> 4) & 15) * 17; o[2] = (v & 15) * 17; o[3] = (v >> 12) * 17;
-        } else {
-            u32 r = (v >> 10) & 31, g = (v >> 5) & 31, b = v & 31;
-
-            o[0] = (u8)((r << 3) | (r >> 2)); o[1] = (u8)((g << 3) | (g >> 2)); o[2] = (u8)((b << 3) | (b >> 2));
-            o[3] = (v & 0x8000) ? 255 : 0;
+    /* one 32-bit store per texel (bytes R, G, B, A in memory order), the format test outside the loop */
+    u32* o32 = (u32*)out;
+    if (pf == PVR_TXRFMT_ARGB4444) {
+        for (u32 k = 0; k < count; k++) {
+            const u32 v = sProdTex[k];
+            o32[k] = (((v >> 8) & 15) * 17) | ((((v >> 4) & 15) * 17) << 8) | (((v & 15) * 17) << 16) | (((v >> 12) * 17) << 24);
+        }
+    } else {
+        for (u32 k = 0; k < count; k++) {
+            const u32 v = sProdTex[k];
+            const u32 r = (v >> 10) & 31, g = (v >> 5) & 31, b = v & 31;
+            o32[k] = ((r << 3) | (r >> 2)) | (((g << 3) | (g >> 2)) << 8) | (((b << 3) | (b >> 2)) << 16) |
+                     ((v & 0x8000) ? 0xFF000000u : 0u);
         }
     }
     return 1;
@@ -2258,6 +2287,9 @@ static int prod_decode(int t, u8* out) {
 
 /* prod_decode into sProdT0 (t = 0) or sProdT1 (t = 1), skipped when that buffer already
    holds this tile's source. */
+#ifdef DC_PERF
+u32 gDcProdDecodes, gDcProdDecodeCI;
+#endif
 static int prod_decode_cached(int t) {
     const TileDescriptor* d = &sTiles[t];
     u32 a = prod_tile_addr(t), k = 2166136261u;
@@ -2267,7 +2299,27 @@ static int prod_decode_cached(int t) {
     for (int i = 0; i < 5; i++) k = (k ^ w[i]) * 16777619u;
     k |= 1;
     if (sProdDecKey[t] == k) return 1;
+#ifdef DC_PERF
+    {
+        extern u32 gDcProdDecodes, gDcProdDecodeCI;
+        gDcProdDecodes++;
+        if (d->fmt == G_IM_FMT_CI) gDcProdDecodeCI++;
+    }
+#endif
+#ifdef DC_REC_TRACE
+    if (sDbgFrameNo >= 400 && sDbgFrameNo < 412)
+        printf("DECTRACE f%u t%d addr %08X fmt %u siz %u %dx%d stride %u pal %u key %08X old %08X\n", (unsigned)sDbgFrameNo, t,
+               (unsigned)a, (unsigned)d->fmt, (unsigned)d->siz, d->width, d->height, (unsigned)d->src_stride,
+               (unsigned)d->palette, (unsigned)k, (unsigned)sProdDecKey[t]);
+#endif
     sProdDecKey[t] = 0;
+    if (sProdDecKey[t ^ 1] == k) {
+        /* the same texture as the other tile (a texture times itself, scrolled two ways) */
+        memcpy(t ? sProdT1 : sProdT0, t ? sProdT0 : sProdT1, (size_t)d->width * d->height * 4);
+        sProdDecKey[t] = k;
+        sProdDecAddr[t] = a;
+        return 1;
+    }
     if (!prod_decode(t, t ? sProdT1 : sProdT0)) return 0;
     sProdDecKey[t] = k;
     sProdDecAddr[t] = a;
@@ -2283,12 +2335,16 @@ static float prod_shift(u32 sh) {
 /* Texel index along one axis of a tile after its wrap / mirror / clamp. */
 static int prod_wrap(int x, int size, u32 cm) {
     if (cm & 2) return x < 0 ? 0 : (x >= size ? size - 1 : x);
+    /* sizes are almost always powers of two: a mask is the same wrap without the
+       division routine (its table misses the data cache on the console) */
+    const int pow2 = size > 0 && (size & (size - 1)) == 0;
     if (cm & 1) {
-        int p = size * 2, k = x % p;
+        int p = size * 2, k = pow2 ? (x & (p - 1)) : x % p;
 
         if (k < 0) k += p;
         return k >= size ? p - 1 - k : k;
     }
+    if (pow2) return x & (size - 1);
     x %= size;
     return x < 0 ? x + size : x;
 }
@@ -2441,6 +2497,54 @@ static int sProdL2Scale[4] = { -1, -1, -1, -1 };
 static inline int prod_const_src(int i) { return i < 4 || i >= 12; }
 
 /* Can every channel go through the tables? (its b and c operands are per-bake constants) */
+/* The common scrolling-layer product (South Clock Town's double-scrolled texture: colour
+   T0 * T1, alpha lerp(T0A, T1A, PRIM_LOD), every third frame): the same integer results as
+   prod_bake_rows(PK_MUL, PK_LERP), worked on the packed texels instead of a byte array. The
+   general loop took ~185 cycles a texel here. Returns 0 when the operands are another shape. */
+static int prod_bake_rows_mullerp(const ProdBake* pb) {
+    const int a = pb->cb[0], c = pb->cb[2];
+    const int aa = pb->ab[0], ab = pb->ab[1], ac = pb->ab[2];
+
+    if (pb->cb[1] != 0 || pb->cb[3] != 0 || pb->cs[0] != 1 || pb->cs[2] != 1) return 0;
+    if (!((a == 8 && c == 4) || (a == 4 && c == 8))) return 0;
+    if (ac != 2 || !((aa == 11 && ab == 7) || (aa == 7 && ab == 11))) return 0;
+    {
+        const int W = pb->W, w0 = pb->w0, w1 = pb->w1;
+        const int plod257 = (int)pb->plod * 257;
+        const int aFromT1 = (aa == 11); /* lerp from T0A toward T1A (else T1A toward T0A) */
+        const u16* idx1 = sProdBil ? sProdIdent : sProdIdx[1];
+        u16* out = sTexDataBuf;
+
+        sProdT1HRow[0] = sProdT1HRow[1] = -1;
+        for (int y = 0; y < pb->H; y++) {
+            const u32* r0 = (const u32*)sProdT0 + (u32)sProdIdx[2][y] * w0;
+            const u32* r1 = (const u32*)sProdT1 + (u32)sProdIdx[3][y] * w1;
+
+            if (sProdBil) {
+                const u32* ta = prod_t1_hrow(sProdIdx[3][y], -1, W, w1);
+                const u32* tb = prod_t1_hrow(sProdIdxB[1][y], sProdIdx[3][y], W, w1);
+                const u32 fy = sProdFrac[1][y];
+
+                for (int x = 0; x < W; x++) sProdT1Row[x] = prod_lerp2(ta[x], tb[x], fy);
+                r1 = sProdT1Row;
+            }
+            for (int x = 0; x < W; x++) {
+                const u32 p = r0[sProdIdx[0][x]], q = r1[idx1[x]];
+                const int r = ((int)(p & 0xFF) * (int)(q & 0xFF) * 257 + 32768) >> 16;
+                const int g = ((int)((p >> 8) & 0xFF) * (int)((q >> 8) & 0xFF) * 257 + 32768) >> 16;
+                const int b = ((int)((p >> 16) & 0xFF) * (int)((q >> 16) & 0xFF) * 257 + 32768) >> 16;
+                const int pa = (int)(p >> 24), qa = (int)(q >> 24);
+                const int from = aFromT1 ? pa : qa, to = aFromT1 ? qa : pa;
+                const int al = from + (((to - from) * plod257 + 32768) >> 16);
+
+                *out++ = (u16)(((((u32)al * 15u + 128u) >> 8) << 12) | ((((u32)r * 15u + 128u) >> 8) << 8) |
+                               ((((u32)g * 15u + 128u) >> 8) << 4) | (((u32)b * 15u + 128u) >> 8));
+            }
+        }
+    }
+    return 1;
+}
+
 static int prod_lut_ok(const ProdBake* pb) {
 #ifdef DC_NO_PROD_LUT
     return 0;
@@ -2535,6 +2639,9 @@ static void __attribute__((noinline)) prod_bake_rows_lut(const ProdBake* pb) {
    the next frame that draws it and has not baked a large one yet. */
 static u32 sBigBakeFrame = 0xFFFFFFFFu;
 
+#ifdef DC_PROD_TRACE
+static int gDcProdKinds;
+#endif
 static TextureCacheEntry* product_texture(void) {
     u32 fam, key = prod_key_now(&fam), frame = sDbgFrameNo;
     ProdSlot* upgrade = NULL;
@@ -2607,6 +2714,10 @@ static TextureCacheEntry* product_texture(void) {
 
     uint64_t bakeT0 = timer_ns_gettime64();
     if (!prod_decode_cached(0) || !prod_decode_cached(1)) return NULL;
+#ifdef DC_PROD_TRACE
+    const uint64_t bakeTdec = timer_ns_gettime64();
+    uint64_t bakeTidx = 0, bakeTrows = 0;
+#endif
     int W = prod_axis(w0, t0->texCms, t0->shifts, w1, t1->texCms, t1->shifts, &mirU);
     int H = prod_axis(h0, t0->texCmt, t0->shiftt, h1, t1->texCmt, t1->shiftt, &mirV);
     int maxTexels = PROD_MAX_TEXELS;
@@ -2686,6 +2797,9 @@ static TextureCacheEntry* product_texture(void) {
         static const float one[4] = { 1, 1, 1, 1 };
         float da = po_eval(sProdOps + 4, 1, 3, one, one);
         ProdBake pb;
+#ifdef DC_PROD_TRACE
+        bakeTidx = timer_ns_gettime64();
+#endif
 
         /* Per channel F(1): a constant bake divides by the CLAMPED value, as the vertex
            colour (get_combiner_color clamps cycle 0) carries clamp(F(1)). */
@@ -2728,7 +2842,23 @@ static TextureCacheEntry* product_texture(void) {
             int ck = (pb.icc[1] == pb.icc[0] && pb.icc[2] == pb.icc[0]) ? prod_kind(pb.cb, pb.icc[0]) : PK_GEN,
                 ak = prod_kind(pb.ab, pb.ia);
 
-            if ((ck == PK_GEN || ak == PK_GEN) && prod_lut_ok(&pb)) {
+#ifdef DC_PROD_TRACE
+            gDcProdKinds = ck * 16 + ak * 2 + ((ck == PK_GEN || ak == PK_GEN) && prod_lut_ok(&pb));
+#endif
+            if (ck == PK_MUL && ak == PK_LERP && pb.icc[0] == 65536 && pb.ia == 65536 && prod_bake_rows_mullerp(&pb)) {
+#ifdef DC_PROD_MULLERP_CHECK
+                /* -DDC_PROD_MULLERP_CHECK: bake again the general way and compare */
+                static u16 sFastOut[256 * 256];
+                static u32 sChecks, sBad;
+
+                memcpy(sFastOut, sTexDataBuf, (size_t)W * H * 2);
+                prod_bake_rows(&pb, PK_MUL, PK_LERP);
+                sChecks++;
+                if (memcmp(sFastOut, sTexDataBuf, (size_t)W * H * 2) != 0 && sBad++ < 10)
+                    printf("PRODMULLERP mismatch %dx%d\n", W, H);
+                if ((sChecks & 63) == 0) printf("PRODMULLERP %u checks, %u mismatches\n", (unsigned)sChecks, (unsigned)sBad);
+#endif
+            } else if ((ck == PK_GEN || ak == PK_GEN) && prod_lut_ok(&pb)) {
                 prod_bake_rows_lut(&pb);
 #ifdef DC_PROD_LUT_CHECK
                 /* -DDC_PROD_LUT_CHECK: bake again the general way and compare */
@@ -2777,6 +2907,9 @@ static TextureCacheEntry* product_texture(void) {
         }
     }
 #endif
+#ifdef DC_PROD_TRACE
+    bakeTrows = timer_ns_gettime64();
+#endif
     vismono_bake_texels(sTexDataBuf, (u32)(W * H), PVR_TXRFMT_ARGB4444);
 
     u32 pw = next_pot((u32)W), ph = next_pot((u32)H);
@@ -2821,6 +2954,12 @@ static TextureCacheEntry* product_texture(void) {
 #endif
 #ifdef DC_PROD_TRACE
     /* -DDC_PROD_TRACE: every bake, with its time, to see what re-bakes and why */
+    printf("PRODPARTS dec %.2f idx %.2f rows %.2f upload %.2f ms bil %d ck %d ak %d lut %d ops %d%d%d%d/%d%d%d%d const %d cb %d%d%d%d ab %d%d%d%d\n",
+           (double)(bakeTdec - bakeT0) / 1e6,
+           (double)(bakeTidx - bakeTdec) / 1e6, (double)(bakeTrows - bakeTidx) / 1e6,
+           (double)(timer_ns_gettime64() - bakeTrows) / 1e6, sProdBil, gDcProdKinds >> 4, (gDcProdKinds >> 1) & 7,
+           gDcProdKinds & 1, sProdOps[0], sProdOps[1], sProdOps[2], sProdOps[3], sProdOps[4], sProdOps[5], sProdOps[6],
+           sProdOps[7], sProdConst, 0, 0, 0, 0, 0, 0, 0, 0);
     printf("PRODBK f%u %.2fms %dx%d a0 %08X a1 %08X uls %u,%u ult %u,%u prov %d upg %d key %08X fam %08X comb %08X%08X "
            "blend %d at %d tr %d pt %d list %d oml %08X prim %02X%02X%02X%02X env %02X%02X%02X%02X plod %02X\n",
            (unsigned)frame, (double)(timer_ns_gettime64() - bakeT0) / 1e6, W, H, (unsigned)prod_tile_addr(0),
@@ -2901,6 +3040,26 @@ static TextureCacheEntry* recolor_texture(int t) {
     fam = key | 1; /* the same texture and use, any colours */
     key = ((key ^ sTexRecolor) * 16777619u) | 1;
 
+    /* Hits (the usual case: the same textures and colours as last frame) go through a small
+       direct-mapped index instead of the scan below, which stays for misses (it also ages
+       slots out and picks the one to reuse). A stale index entry is caught by the key check. */
+    {
+        static u8 sRecIdx[64];
+        ProdSlot* p = &sRec[sRecIdx[(key >> 7) & 63]];
+
+        if (p->key == key) {
+            p->lastFrame = frame;
+            return &p->e;
+        }
+        for (int i = 0; i < REC_SLOTS; i++) {
+            if (sRec[i].key == key) {
+                sRecIdx[(key >> 7) & 63] = (u8)i;
+                sRec[i].lastFrame = frame;
+                return &sRec[i].e;
+            }
+        }
+    }
+
     for (int i = 0; i < REC_SLOTS; i++) {
         ProdSlot* p = &sRec[i];
 
@@ -2925,6 +3084,13 @@ static TextureCacheEntry* recolor_texture(int t) {
         return &older->e;
     }
     if (victim == NULL) return NULL;
+#ifdef DC_REC_TRACE
+    if (sDbgFrameNo >= 700 && sDbgFrameNo < 720)
+        printf("RECTRACE slot f%u t%d addr %08X %dx%d key %08X fam %08X older %d victimkey %08X A %.3f %.3f %.3f B %.3f %.3f %.3f\n",
+               (unsigned)frame, t, (unsigned)prod_tile_addr(t), t0->width, t0->height, (unsigned)key, (unsigned)fam,
+               older != NULL, (unsigned)victim->key, (double)sRecolorA[0], (double)sRecolorA[1], (double)sRecolorA[2],
+               (double)sRecolorB[0], (double)sRecolorB[1], (double)sRecolorB[2]);
+#endif
 
     int w0 = t0->width, h0 = t0->height, opaque;
     if (!prod_decode_cached(t)) return NULL;
@@ -2942,6 +3108,43 @@ static TextureCacheEntry* recolor_texture(int t) {
            curved edge (the step to the next level). */
         opaque = 1;
         for (int k = 0; k < w0 * h0 && opaque; k++) opaque = dec[k * 4 + 3] == 255;
+#ifndef DC_NO_REC_LUT
+        /* Each output field depends on one 8-bit input channel only: tables of the packed
+           field per channel value (768-1024 entries) instead of the formula per texel
+           (Clock Town's sky re-bakes ~1.25 32x32 tiles a frame as its colours drift). */
+        {
+            /* in the decode staging buffer (16 KB, idle once prod_decode_cached above is done):
+               no new static memory */
+            u16 (*const sL)[256] = (u16 (*)[256])(void*)sProdRaw;
+
+
+            for (int c = 0; c < 3; c++) {
+                for (int x = 0; x < 256; x++) {
+                    int v = A[c] + ((D[c] * x * 257 + 32768) >> 16);
+                    const u32 q = (u32)(v < 0 ? 0 : (v > 255 ? 255 : v));
+
+                    if (opaque)
+                        sL[c][x] = (u16)(c == 0   ? ((q * 31u + 128u) >> 8) << 11
+                                         : c == 1 ? ((q * 63u + 128u) >> 8) << 5
+                                                  : (q * 31u + 128u) >> 8);
+                    else
+                        sL[c][x] = (u16)(((q * 15u + 128u) >> 8) << (8 - 4 * c));
+                }
+            }
+            if (opaque) {
+                for (int k = 0; k < w0 * h0; k++) {
+                    const u8* p = dec + k * 4;
+                    *out++ = sL[0][p[0]] | sL[1][p[1]] | sL[2][p[2]];
+                }
+            } else {
+                for (int x = 0; x < 256; x++) sL[3][x] = (u16)((((u32)x * 15u + 128u) >> 8) << 12);
+                for (int k = 0; k < w0 * h0; k++) {
+                    const u8* p = dec + k * 4;
+                    *out++ = sL[3][p[3]] | sL[0][p[0]] | sL[1][p[1]] | sL[2][p[2]];
+                }
+            }
+        }
+#else
         for (int k = 0; k < w0 * h0; k++) {
             const u8* p = dec + k * 4;
             u32 q[3];
@@ -2959,6 +3162,7 @@ static TextureCacheEntry* recolor_texture(int t) {
                                (((q[1] * 15u + 128u) >> 8) << 4) | ((q[2] * 15u + 128u) >> 8));
             }
         }
+#endif
     }
     gDcRecolorBakes++;
 #ifdef DC_CC_TRACE
@@ -3354,6 +3558,7 @@ static void rsp_reset(void) {
     memset(&sCombinerState, 0, sizeof(sCombinerState));
     sCombinerState.d0 = 4;
     sCombinerState.d1 = 0;
+    sCombineValid = 0; /* sCombineMode no longer describes sCombinerState: the next SETCOMBINE parses */
     sEmitCacheDirty = 1;
     sCombCacheDirty = 1;
     sCcVer++;
@@ -3385,6 +3590,7 @@ static void rsp_reset(void) {
     // Reset other mode registers
     sOtherModeL = Z_CMP | Z_UPD;
     sOtherModeH = 0;
+    sOmlApplied = 0; /* the derived fog/offset state was not recomputed: the next SETOTHERMODE_L applies */
 }
 
 static void recalc_MP(void) {
@@ -4902,6 +5108,13 @@ static void pvr_resolve_rendertile(void) {
     if (sTiles[G_TX_RENDERTILE].texDirty) {
         gDcProdCaller = 1;
         resolve_tile_texture(G_TX_RENDERTILE);
+#ifdef DC_EMIT_STATS
+        {
+            extern u32 gDcEsResolve, gDcEsResolveSame;
+            gDcEsResolve++;
+            if (sCurrentboundTexture == sTiles[G_TX_RENDERTILE].texture) gDcEsResolveSame++;
+        }
+#endif
 //        if ((sCurrentboundTexture != NULL) && (sCurrentboundTexture->id != sTiles[G_TX_RENDERTILE].texture->id)) {
         if (sCurrentboundTexture != sTiles[G_TX_RENDERTILE].texture) {
             sCurrentboundTexture = sTiles[G_TX_RENDERTILE].texture;
@@ -4916,6 +5129,9 @@ static void pvr_resolve_rendertile(void) {
 
 static void pvr_ensure_header(void) {
     if (!sPvrNeedHeader) return;
+#ifdef DC_EMIT_STATS
+    gDcEsHdr++;
+#endif
     /* Each new batch inside the menu bands is a later draw: bump the layer. */
     if (sPauseMenuNear || sPauseUINear) sMenuLayer++;
     pvr_resolve_rendertile();
@@ -4937,6 +5153,9 @@ static void pvr_ensure_header(void) {
     if ((sCurrentboundTexture != NULL) && (sCurrentboundTexture->id != 0)) {
         SHZ_PREFETCH(&sPvrHdrTex);
         if (sPvrTexDirty || (sPvrHdrTexId != sCurrentboundTexture->id)) {
+#ifdef DC_EMIT_STATS
+            gDcEsRebuild++;
+#endif
             pvr_rebuild_tex_header(sCurrentboundTexture);
             sPvrTexDirty = 0;
         }
@@ -5919,6 +6138,9 @@ static void handle_vtx(u32 w0, u32 w1) {
         d->v = v->tc[1] * tst;
     }
 
+#ifdef DC_TEST_NOLIGHT /* test only: no lighting passes (wrong colours), to time them */
+    lightingEnabled = 0;
+#endif
     if (lightingEnabled) {
         /* Pass 2: per-light intensities. XMTRX = COEFF; FTRV(raw s8 normal)_i = cos_i. */
         shz_xmtrx_load_3x3((const shz_mat3x3_t*)sCoeffMtx);
@@ -6245,22 +6467,9 @@ static DC_HOT u32 sEC_precompArgb = 0;
    reads src->fog) — precompute once per state change instead of per vertex. */
 static DC_HOT int sEC_fogConst = 0;
 static DC_HOT u32 sEC_fogOargbConst = 0;
-static void emit_cache_rebuild(void) {
-    sEC_invTexW = shz_divf_fsrra(sCurrentTexUScale, (float)(sCurrentTexWidth > 0 ? sCurrentTexWidth : 1));
-    sEC_invTexH = shz_divf_fsrra(sCurrentTexVScale, (float)(sCurrentTexHeight > 0 ? sCurrentTexHeight : 1));
-    sEC_uls = sCurrentUls;
-    sEC_ult = sCurrentUlt;
-    int shifts = sTiles[0].shifts, shiftt = sTiles[0].shiftt;
-    sEC_uShiftMul = 1.0f; sEC_vShiftMul = 1.0f;
-    if (shifts > 0 && shifts < 11) sEC_uShiftMul = shz_invf_fsrra((float)(1 << shifts));
-    else if (shifts >= 11) sEC_uShiftMul = (float)(1 << (16 - shifts));
-    if (shiftt > 0 && shiftt < 11) sEC_vShiftMul = shz_invf_fsrra((float)(1 << shiftt));
-    else if (shiftt >= 11) sEC_vShiftMul = (float)(1 << (16 - shiftt));
-    /* The combiner results below depend only on the combine mode and prim/env colour
-       (sTexSubst is 1/1 outside one temporary block), not on texture state, which
-       dirties this cache far more often (every settile/loadtile/texture bind). */
-    if (sCombCacheDirty) {
-        sCombCacheDirty = 0;
+/* emit_cache_rebuild's combiner part: the colour for constant-shade modes, or the affine
+   A*shade + B form, and the constant offset colour (see the comments inside) */
+static void comb_memo_compute(void) {
         sEC_shadeConst = !sCombinerState.uses_shade;
         if (sEC_shadeConst) {
             float dummy[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -6326,9 +6535,97 @@ static void emit_cache_rebuild(void) {
         } else {
             sEC_fogConst = 0;
         }
+}
+
+typedef struct {
+    u64 mode, prim;
+    u32 env, flags, precompArgb, fogOargbConst;
+    float A[4], B[4];
+    u8 valid, envValid, shadeConst, affine, fogConst;
+} CombMemo;
+#define COMB_MEMO_N 32
+static CombMemo sCombMemo[COMB_MEMO_N];
+
+static void emit_cache_rebuild(void) {
+    sEC_invTexW = shz_divf_fsrra(sCurrentTexUScale, (float)(sCurrentTexWidth > 0 ? sCurrentTexWidth : 1));
+    sEC_invTexH = shz_divf_fsrra(sCurrentTexVScale, (float)(sCurrentTexHeight > 0 ? sCurrentTexHeight : 1));
+    sEC_uls = sCurrentUls;
+    sEC_ult = sCurrentUlt;
+    int shifts = sTiles[0].shifts, shiftt = sTiles[0].shiftt;
+    sEC_uShiftMul = 1.0f; sEC_vShiftMul = 1.0f;
+    if (shifts > 0 && shifts < 11) sEC_uShiftMul = shz_invf_fsrra((float)(1 << shifts));
+    else if (shifts >= 11) sEC_uShiftMul = (float)(1 << (16 - shifts));
+    if (shiftt > 0 && shiftt < 11) sEC_vShiftMul = shz_invf_fsrra((float)(1 << shiftt));
+    else if (shiftt >= 11) sEC_vShiftMul = (float)(1 << (16 - shiftt));
+    /* The combiner results below depend only on the combine mode and prim/env colour
+       (sTexSubst is 1/1 outside one temporary block), not on texture state, which
+       dirties this cache far more often (every settile/loadtile/texture bind). */
+    if (sCombCacheDirty) {
+        sCombCacheDirty = 0;
+#if !defined(DC_NO_COMB_MEMO) && !defined(DC_NO_REDUN_SKIP)
+        /* The results below are a pure function of the combine mode, the prim/env colours
+           and LOD fraction (their command words), the texel stand-in and the derived add /
+           recolour flags: a small cache keyed by those skips the three combiner evaluations
+           for modes and colours seen before (draws alternate between a few). Not for the
+           per-frame reset combiner (rsp_reset), which sCombineMode does not describe. */
+        if (!sCombineValid) {
+            comb_memo_compute();
+        } else {
+            cc_update_state(); /* what the first get_combiner_color in comb_memo_compute does */
+            const u32 flags = (u32)sDoAdd | ((u32)sShadeAdd << 4) | ((u32)sRecolorActive << 5) |
+                              ((u32)sRecolorMode << 6) | ((sTexSubst1 != 0.0f) ? 0x100u : 0u);
+            u32 h = (u32)sCombineMode * 0x9E3779B1u ^ (u32)(sCombineMode >> 32) * 0x85EBCA6Bu ^
+                    (u32)sPrimKey * 0xC2B2AE35u ^ (u32)(sPrimKey >> 32) * 0x27D4EB2Fu ^ (u32)sEnvKey * 0x165667B1u ^
+                    flags * 0xD3A2646Cu;
+            CombMemo* const m = &sCombMemo[(h ^ (h >> 15)) & (COMB_MEMO_N - 1)];
+            if (m->valid && m->mode == sCombineMode && m->prim == sPrimKey && m->env == (u32)sEnvKey &&
+                m->envValid == (sEnvKey != ~0ull) && m->flags == flags) {
+#ifdef DC_COMB_MEMO_CHECK
+                comb_memo_compute();
+                if (sEC_shadeConst != m->shadeConst || sEC_combAffine != m->affine ||
+                    (m->shadeConst && sEC_precompArgb != m->precompArgb) || sEC_fogConst != m->fogConst ||
+                    (m->fogConst && sEC_fogOargbConst != m->fogOargbConst) ||
+                    (m->affine && (memcmp(sEC_combA, m->A, sizeof(m->A)) | memcmp(sEC_combB, m->B, sizeof(m->B))))) {
+                    static u32 sBad;
+                    if (sBad++ < 20)
+                        printf("COMBMEMO mismatch mode %08X%08X\n", (unsigned)(sCombineMode >> 32), (unsigned)sCombineMode);
+                }
+                {
+                    static u32 sHits;
+                    if ((++sHits & 0xFFFF) == 0) printf("COMBMEMO %u hits checked\n", (unsigned)sHits);
+                }
+#endif
+                sEC_shadeConst = m->shadeConst;
+                sEC_precompArgb = m->precompArgb;
+                sEC_combAffine = m->affine;
+                memcpy(sEC_combA, m->A, sizeof(m->A));
+                memcpy(sEC_combB, m->B, sizeof(m->B));
+                sEC_fogOargbConst = m->fogOargbConst;
+                sEC_fogConst = m->fogConst;
+            } else {
+                comb_memo_compute();
+                m->valid = 1;
+                m->mode = sCombineMode;
+                m->prim = sPrimKey;
+                m->env = (u32)sEnvKey;
+                m->envValid = (sEnvKey != ~0ull);
+                m->flags = flags;
+                m->shadeConst = (u8)sEC_shadeConst;
+                m->precompArgb = sEC_precompArgb;
+                m->affine = (u8)sEC_combAffine;
+                memcpy(m->A, sEC_combA, sizeof(m->A));
+                memcpy(m->B, sEC_combB, sizeof(m->B));
+                m->fogOargbConst = sEC_fogOargbConst;
+                m->fogConst = (u8)sEC_fogConst;
+            }
+        }
+#else
+        comb_memo_compute();
+#endif
     }
 
     sEmitCacheDirty = 0;
+
     sEmitVer++;
     sTriSetupOk = sInvisOk = 0;
 }
@@ -6340,6 +6637,7 @@ typedef struct TriSetup {
     float zscale, zbias;
     int mtexState, mtSky, mtSilInTex1;
     u8 mtBaseInv;
+    u8 fastOk; /* no two-texture pass, constant depth or decal offset: emit_triangle_fast's direct path */
 } TriSetup;
 static DC_HOT TriSetup sTS;
 static void tri_setup_build(void) {
@@ -6427,6 +6725,7 @@ static void tri_setup_build(void) {
         if (untexFog) h = (h ^ ((u32)ufr | ((u32)ufg << 8) | ((u32)ufb << 16))) * 0xC2B2AE35u;
         sTS.triKey = h | 1u;
     }
+    sTS.fastOk = (u8)(!sTS.mtexState && sTS.zmode == 0 && !(sTS.zbias > 0.0f));
     sTriSetupOk = 1;
 }
 
@@ -6434,6 +6733,16 @@ static void tri_setup_build(void) {
    (sTS, the emit cache), into vc with the state key. Out of line: emit_triangle_fast's per-vertex
    loop runs it once per vertex per state, and reuses vc for the vertex's other triangles. */
 static __attribute__((noinline)) void evc_fill(const LoadedVertex* src, EmitVtxCache* vc, u32 triKey) {
+#ifdef DC_EMIT_STATS
+    gDcEsEvc++;
+#endif
+#ifdef DC_TEST_NOEVC /* test only: no per-vertex colour/UV work (wrong picture), to time it */
+    vc->key = triKey;
+    vc->argb = 0xFF808080u;
+    vc->oargb = 0;
+    vc->u = vc->v = 0.0f;
+    return;
+#endif
     const int damage = sTS.damage;
     const int fogConstOn = sEC_fogConst;
     const u32 fogConstVal = sEC_fogOargbConst;
@@ -6629,6 +6938,50 @@ static DC_TRI_SECTION void emit_triangle_fast(LoadedVertex* v0, LoadedVertex* v1
         s2DDepth += OVERLAY_Z_STEP;
     else if (sTS.advSky)
         if (sSkyZ < 1.0e-5f) sSkyZ *= 1.0f + 1.0f / 4096.0f; /* keep submission order under TR autosort */
+#if !defined(DC_PIXEL_TRACE) && !defined(DC_EMIT_GENERAL) && !defined(DC_PROFILE)
+    /* The common case first, before the general path's twenty state reads: straight to the PVR
+       (no buffered list, two-texture pass, constant depth or decal offset), only the cache
+       lookup, the depth and the store-queue write per vertex (tri_setup_build decides fastOk). */
+    if (sTS.fastOk && !(sPtBuffering | sTrBuffering)) {
+        const float zscale = sTS.zscale;
+        const u32 triKey = sTS.triKey;
+        LoadedVertex* const srcs[3] = { v0, v1, v2 };
+
+#ifdef DC_EMIT_STATS
+        gDcEs[0]++;
+#endif
+        for (int i = 0; i < 3; i++) {
+            LoadedVertex* const src = srcs[i];
+            const u32 vidx = (u32)(src - sVertexBuffer);
+            EmitVtxCache tmp;
+            EmitVtxCache* vc = &tmp;
+
+#ifndef DC_NO_EVC
+            if (vidx < (u32)UCODE_MAX_VERTS) {
+                vc = &sEVC[vidx];
+                if (vc->key != triKey) evc_fill(src, vc, triKey);
+            } else
+#endif
+                evc_fill(src, vc, triKey);
+            float pvr_z = src->inv_w * zscale;
+            if (pvr_z < 0.0000001f) pvr_z = 0.0000001f;
+            if (pvr_z > max_z) max_z = pvr_z;
+            if (pvr_z > sFrameMaxZ) sFrameMaxZ = pvr_z;
+            dc_fast_t* const dst = (dc_fast_t*)pvr_dr_target(sDrState);
+            dst->vert.x = src->screen_x;
+            dst->vert.y = src->screen_y;
+            dst->vert.z = pvr_z;
+            dst->texture.u = vc->u;
+            dst->texture.v = vc->v;
+            dst->color.packed = vc->argb;
+            dst->oargb = vc->oargb;
+            dst->flags = (i == 2) ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+            pvr_dr_commit(dst);
+        }
+        sPvrFrameBytes += 96;
+        return;
+    }
+#endif
     float uls = sEC_uls;
     float ult = sEC_ult;
     int shade_const = sEC_shadeConst;
@@ -6680,6 +7033,9 @@ static DC_TRI_SECTION void emit_triangle_fast(LoadedVertex* v0, LoadedVertex* v1
     /* The common case: straight to the PVR (no buffered list, two-texture pass, constant depth
        or decal offset). Only the cache lookup, the depth and the store-queue write per vertex;
        everything else is per state (evc_fill). -DDC_EMIT_GENERAL turns it off. */
+#ifdef DC_EMIT_STATS
+    gDcEs[(mtexState ? 1 : 0) + (sPtBuffering ? 2 : 0) + (sTrBuffering ? 4 : 0) + (zconstOn ? 8 : 0) + ((zbias > 0.0f) ? 16 : 0)]++;
+#endif
     if (!mtexState && !sPtBuffering && !sTrBuffering && !zconstOn && !(zbias > 0.0f)) {
         for (int i = 0; i < 3; i++) {
             LoadedVertex* const src = srcs[i];
@@ -7050,6 +7406,10 @@ static inline void lv_mid(LoadedVertex* o, const LoadedVertex* a, const LoadedVe
 static u32 sAffRoots, sAffOut, sAffRootsF, sAffOutF;
 #endif
 static DC_TRI_SECTION void emit_triangle_n64(LoadedVertex* v0, LoadedVertex* v1, LoadedVertex* v2, int depth) {
+#ifdef DC_TEST_NOEMIT /* test only: culling done, nothing sent to the PVR (blank picture), to time emission */
+    (void)v0; (void)v1; (void)v2; (void)depth;
+    return;
+#endif
 #if DC_AFFINE_SHADE
     const float a = v0->inv_w, b = v1->inv_w, c = v2->inv_w;
     const float mn = a < b ? (a < c ? a : c) : (b < c ? b : c);
@@ -7335,6 +7695,67 @@ static DC_HOT int sDlDepth;
 #define TRICULL(f) (sTriCull.f++)
 #else
 #define TRICULL(f) ((void)0)
+#endif
+#ifdef DC_EMIT_STATS
+/* -DDC_EMIT_STATS (test): emit_triangle_fast calls by path (bit 1 two-texture, 2 PT buffered,
+   4 TR buffered, 8 constant depth, 16 decal offset; 0 = the fast path), headers, rebuilt texture
+   headers and evc_fill calls, every 300 frames */
+u32 gDcEs[32], gDcEsHdr, gDcEsRebuild, gDcEsEvc, gDcEsResolve, gDcEsResolveSame;
+u32 gDcEsPairs, gDcEsPairsFast, gDcEsPairsQuad;
+#endif
+#ifdef DC_RUN_STATS
+#define RS_MAXSIG 24
+static char sRsSig[RS_MAXSIG * 3 + 1];
+static int sRsLen, sRsPool, sRsCmds;
+typedef struct { char sig[RS_MAXSIG * 3 + 1]; u32 n, cmds; u8 pool; } RsEntry;
+static RsEntry sRsTab[512];
+static u32 sRsRuns[2], sRsRunCmds[2];
+void DcRunStats_Cmd(int isState, u8 cmd, int pool) {
+    if (isState) {
+        if (sRsLen == 0) sRsPool = pool;
+        if (sRsLen < RS_MAXSIG) {
+            static const char hx[] = "0123456789ABCDEF";
+            sRsSig[sRsLen * 3] = hx[cmd >> 4];
+            sRsSig[sRsLen * 3 + 1] = hx[cmd & 15];
+            sRsSig[sRsLen * 3 + 2] = ' ';
+            sRsSig[sRsLen * 3 + 3] = 0;
+        }
+        sRsLen++;
+        return;
+    }
+    if (sRsLen == 0) return;
+    sRsRuns[sRsPool]++;
+    sRsRunCmds[sRsPool] += (u32)sRsLen;
+    {
+        u32 h = 2166136261u;
+        for (const char* c = sRsSig; *c; c++) h = (h ^ (u8)*c) * 16777619u;
+        h = (h ^ (u32)sRsPool) * 16777619u;
+        for (int k = 0; k < 8; k++) {
+            RsEntry* e = &sRsTab[(h + k) & 511];
+            if (e->n == 0) { memcpy(e->sig, sRsSig, sizeof(e->sig)); e->pool = (u8)sRsPool; }
+            if (e->pool == sRsPool && strcmp(e->sig, sRsSig) == 0) { e->n++; e->cmds += (u32)sRsLen; break; }
+        }
+    }
+    sRsLen = 0;
+    sRsSig[0] = 0;
+}
+static void DcRunStats_Report(void) {
+    static u32 sF;
+    if (++sF < 300) return;
+    printf("RUNSTATS per frame: static runs %u (%u cmds), pool runs %u (%u cmds)\n", (unsigned)(sRsRuns[0] / 300),
+           (unsigned)(sRsRunCmds[0] / 300), (unsigned)(sRsRuns[1] / 300), (unsigned)(sRsRunCmds[1] / 300));
+    for (int t = 0; t < 12; t++) {
+        RsEntry* best = NULL;
+        for (int k = 0; k < 512; k++) if (sRsTab[k].n && (!best || sRsTab[k].cmds > best->cmds)) best = &sRsTab[k];
+        if (!best) break;
+        printf("RUNSIG %s n %u/frame cmds %u/frame: %s\n", best->pool ? "pool  " : "static", (unsigned)(best->n / 300),
+               (unsigned)(best->cmds / 300), best->sig);
+        best->n = 0;
+    }
+    memset(sRsTab, 0, sizeof(sRsTab));
+    sRsRuns[0] = sRsRuns[1] = sRsRunCmds[0] = sRsRunCmds[1] = 0;
+    sF = 0;
+}
 #endif
 /* draw_alpha_zero for triangles; ortho (2D) triangles are left alone */
 static int tri_draw_invisible(void) {
@@ -7680,13 +8101,26 @@ static void handle_setcombine(u32 w0, u32 w1) {
 #ifdef DC_CC_TRACE
     cc_trace(w0, w1);
 #endif
-    sEmitCacheDirty = 1;
-    sCombCacheDirty = 1;
-    sCcVer++;
-    sCombineMode = ((u64)w0 << 32) | w1;
-    parse_combiner();
-    recolor_update();
-    product_update();
+#ifndef DC_NO_REDUN_SKIP
+    /* The mode already in force (~40% in Clock Town): the parse, the recolour and product
+       choices and the combiner caches only depend on the mode (and colours, whose own
+       commands keep them current); the alpha-test and buffering choice below also reads
+       the other modes and the current list, so it still runs. */
+    if (sCombineMode == (((u64)w0 << 32) | w1) && sCombineValid && !DC_REDUN_NO_CC) {
+        sCombSame = 1;
+    } else
+#endif
+    {
+        sCombSame = 0;
+        sCombineValid = 1;
+        sEmitCacheDirty = 1;
+        sCombCacheDirty = 1;
+        sCcVer++;
+        sCombineMode = ((u64)w0 << 32) | w1;
+        parse_combiner();
+        recolor_update();
+        product_update();
+    }
     u32 ac_cc = sOtherModeL & 0x3;
     int cvg_cc = (sOtherModeL >> 12) & 0x1;
     int newAt = (ac_cc == 1) || (cvg_cc && sCombinerState.alpha_uses_texture);
@@ -7814,6 +8248,9 @@ static void othermode_l_apply(void) {
     flush_triangles();
     sPolygonOffsetBias = (zmode == 3) ? 0.01f : 0.0f;
     handle_othermode_apply_alpha();
+    sOmlApplied = 1;
+    sOmlAppliedL = sOtherModeL;
+    sOmlAppliedH = sOtherModeH;
 }
 
 /* F3DEX2 G_SETOTHERMODE_L/H: w0 bits 8-15 hold 32 - shift - len and bits 0-7 hold len - 1
@@ -7830,7 +8267,19 @@ static u32 othermode_mask(u32 w0) {
 
 static void handle_setothermode_l(u32 w0, u32 w1) {
     u32 mask = othermode_mask(w0);
+    const u32 prev = sOtherModeL;
     sOtherModeL = (sOtherModeL & ~mask) | (w1 & mask);
+#ifndef DC_NO_REDUN_SKIP
+    /* The value already in force (~150 of ~170 a frame in Clock Town): everything derived from
+       it is unchanged, so no new header; the alpha-test/buffering choice also reads the
+       combiner and the current list, so it still runs. */
+    if (sOmlApplied && sOtherModeL == sOmlAppliedL && sOtherModeH == sOmlAppliedH && !DC_REDUN_NO_OML) {
+        handle_othermode_apply_alpha();
+        return;
+    }
+#else
+    (void)prev;
+#endif
     othermode_l_apply();
 }
 
@@ -7869,6 +8318,7 @@ static void handle_rdpsetothermode(u32 w0, u32 w1) {
     flush_triangles();
     sPolygonOffsetBias = (zmode == 3) ? 0.01f : 0.0f;
     handle_othermode_apply_alpha();
+    sOmlApplied = 0; /* derived state set here differs from othermode_l_apply's (fog mode) */
 }
 
 static void handle_settile(u32 w0, u32 w1) {
@@ -7920,6 +8370,25 @@ static void handle_settile(u32 w0, u32 w1) {
     }
 }
 
+/* The raw palette equals the saved copy of the last one loaded (count entries). Most loads
+   repeat it: 32 bytes per step with one test, the source prefetched a line ahead. */
+static int tlut_same(const u16* raw, int count) {
+    const int bytes = count * 2;
+    if (((uintptr_t)raw & 3) != 0) return memcmp(raw, sLastTlutRaw, bytes) == 0;
+    const u32* a = (const u32*)raw;
+    const u32* b = (const u32*)sLastTlutRaw;
+    int n = bytes >> 5;
+    while (n-- > 0) {
+        __builtin_prefetch(a + 8);
+        const u32 d = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) | (a[4] ^ b[4]) | (a[5] ^ b[5]) |
+                      (a[6] ^ b[6]) | (a[7] ^ b[7]);
+        if (d) return 0;
+        a += 8;
+        b += 8;
+    }
+    return memcmp(a, b, bytes & 31) == 0;
+}
+
 static void handle_loadtlut(u32 w0, u32 w1) {
     int tile = (w1 >> 24) & 0x7;
     int count = ((w1 >> 14) & 0x3FF) + 1;
@@ -7936,7 +8405,7 @@ static void handle_loadtlut(u32 w0, u32 w1) {
         const u16* raw = (const u16*)palData;
         sTlutCalls++;
         if (offset == sLastTlutOffset && count == sLastTlutCount && (int)sTlutType == sLastTlutType &&
-            memcmp(raw, sLastTlutRaw, count * 2) == 0) {
+            tlut_same(raw, count)) {
             sTlutRedundant++;
             return;
         }
@@ -7949,17 +8418,31 @@ static void handle_loadtlut(u32 w0, u32 w1) {
                4-entry group is the native u16 at index i ^ 3 (what swap_bytes_64 + bswap16
                produced; a trailing partial group was never swapped). sTlutSum tracks the
                sum of sTLUT for compute_tlut_checksum(). */
-            int full = count & ~3;
-            for (int j = 0; j < count; j++) {
-                u16 tlut_val = (j < full) ? raw[j ^ 3] : __builtin_bswap16(raw[j]);
-                int i = offset + j; /* TMEM destination (MM loads CI4 palettes at e.g. entry 240) */
-                if (sTlutType == 3)
-                    tlut_val = ia16_to_rgba16(tlut_val);
-                else
-                    tlut_val = (tlut_val << 15) | (tlut_val >> 1);
-                sTlutSum += (u32)tlut_val - (u32)sTLUT[i];
-                sTLUT[i] = tlut_val;
+            const int full = count & ~3;
+            u16* const dst = &sTLUT[offset]; /* TMEM destination (MM loads CI4 palettes at e.g. entry 240) */
+            u32 sum = sTlutSum;
+            /* the type test and the group/tail choice hoisted out of the per-entry loop */
+            if (sTlutType == 3) {
+                for (int j = 0; j < full; j++) {
+                    const u16 v = ia16_to_rgba16(raw[j ^ 3]);
+                    sum += (u32)v - (u32)dst[j];
+                    dst[j] = v;
+                }
+            } else {
+                for (int j = 0; j < full; j++) {
+                    const u16 r = raw[j ^ 3];
+                    const u16 v = (u16)((r << 15) | (r >> 1));
+                    sum += (u32)v - (u32)dst[j];
+                    dst[j] = v;
+                }
             }
+            for (int j = full; j < count; j++) {
+                u16 v = __builtin_bswap16(raw[j]);
+                v = (sTlutType == 3) ? ia16_to_rgba16(v) : (u16)((v << 15) | (v >> 1));
+                sum += (u32)v - (u32)dst[j];
+                dst[j] = v;
+            }
+            sTlutSum = sum;
         }
         sTlutDirty = 1;
 
@@ -8083,7 +8566,11 @@ static void handle_settilesize(u32 w0, u32 w1) {
     u32 load_stride = sTileLoad[tile].stride;
     if (load_w <= 0 && sTileLoad[tile].texels > 0 && sTiles[tile].line > 0) {
         load_w = tile_line_texels(sTiles[tile].line, sTiles[tile].siz);
-        load_h = (load_w > 0) ? (int)(sTileLoad[tile].texels / (u32)load_w) : 0;
+        /* (a shift for the usual power-of-two widths: the division routine's table misses
+           the console's data cache, and this runs for most texture loads) */
+        load_h = (load_w <= 0) ? 0
+                 : ((load_w & (load_w - 1)) == 0) ? (int)(sTileLoad[tile].texels >> __builtin_ctz((u32)load_w))
+                                                  : (int)(sTileLoad[tile].texels / (u32)load_w);
         load_stride = 0;
     }
     u32 src_stride = sTiles[tile].src_stride;
@@ -8153,7 +8640,8 @@ static void handle_loadblock(u32 w0, u32 w1) {
     tmem_record_load(tile);
 
     if (sCurTexWidth > 0) {
-        sTiles[tile].height = texels / sCurTexWidth;
+        sTiles[tile].height = ((sCurTexWidth & (sCurTexWidth - 1)) == 0) ? texels >> __builtin_ctz((u32)sCurTexWidth)
+                                                                       : texels / sCurTexWidth;
         if (sTiles[tile].height < 1) sTiles[tile].height = 1;
     } else {
         sTiles[tile].height = 1;
@@ -8612,7 +9100,19 @@ static void walk_dl_cull(Gfx* dl, int depth) {
         if (e->state == 1 && !e->hasMtx && (uintptr_t)pc_resolve_addr(dl[e->firstVtx].words.w1) != e->vtx0) sHorseSrcMiss++;
     }
 #endif
-    if (e && e->state == 1 && (e->hasMtx ? dlcull_mtx_offscreen(dl) : dlcull_offscreen(e, dl))) {
+    /* A list with its own matrices (skinned limbs) is tested by scanning all its vertex batches,
+       which costs about as much as a few vertices each time. Once such a list has been visible
+       on 8 tests in a row, test it every 4th frame only (on the others it is drawn: culling is
+       optional, so this never drops anything). `seen` counts the streak once learning is over. */
+    int cullTest = 1;
+    if (e && e->state == 1 && e->hasMtx && e->seen >= 8 &&
+        ((sDlCullClearFrame + ((u32)(uintptr_t)dl >> 5)) & 3) != 0)
+        cullTest = 0;
+    if (e && e->state == 1 && cullTest && e->hasMtx && !dlcull_mtx_offscreen(dl)) {
+        if (e->seen < 255) e->seen++;
+        cullTest = 0; /* tested: visible */
+    }
+    if (e && e->state == 1 && cullTest && (e->hasMtx ? (e->seen = 0, 1) : dlcull_offscreen(e, dl))) {
 #ifdef DC_HORSE_LOG
         if (gDcHorseBracket) sHorseSkipped++;
 #endif
@@ -8635,6 +9135,12 @@ static void walk_dl_cull(Gfx* dl, int depth) {
     walk_dl_body(dl, depth);
 #endif
 }
+#ifdef DC_TEST_STATESKIP
+u32 gDcTestPollNow;
+#endif
+#ifdef DC_CMD_STATS
+u32 gDcCmdN[256], gDcCmdSame[256], gDcCmdLast0[256], gDcCmdLast1[256];
+#endif
 static void walk_dl_body(Gfx* dl, int depth) {
     __builtin_prefetch(dl);
 
@@ -8676,6 +9182,13 @@ static void walk_dl_body(Gfx* dl, int depth) {
         }
         u32 w0 = dl[i].words.w0;
         u8 cmd = (w0 >> 24) & 0xFF;
+
+#ifndef DC_NO_DL_PREFETCH
+        /* The command stream is read once a frame (~80 KB in Clock Town) and mostly misses the
+           operand cache on the console: fetch the line 8 commands ahead (one 32-byte line holds
+           4 commands, so every 4th command). A prefetch never faults. */
+        if ((i & 3) == 0) __builtin_prefetch(&dl[i + 8]);
+#endif
 
         /* Fast-skip N64 sync/noop commands — ~1600/frame, pure overhead on DC */
         if (cmd == G_RDPPIPESYNC || cmd == G_RDPLOADSYNC ||
@@ -8802,6 +9315,47 @@ static void walk_dl_body(Gfx* dl, int depth) {
             continue;
         }
 
+#ifdef DC_RUN_STATS
+        /* test: runs of consecutive state commands, by opcode sequence, static lists vs this frame's
+           pool; printed every 300 frames (top sequences) */
+        {
+            static const u8 sIsState[256] = { [G_SETTIMG] = 1, [G_SETTILE] = 1, [G_SETTILESIZE] = 1, [G_LOADBLOCK] = 1,
+                [G_LOADTILE] = 1, [G_LOADTLUT] = 1, [G_SETCOMBINE] = 1, [G_SETPRIMCOLOR] = 1, [G_SETENVCOLOR] = 1,
+                [G_SETOTHERMODE_H] = 1, [G_SETOTHERMODE_L] = 1, [G_RDPSETOTHERMODE] = 1, [G_TEXTURE] = 1,
+                [G_GEOMETRYMODE] = 1, [G_SETFOGCOLOR] = 1, [G_SETPRIMDEPTH] = 1 };
+            extern void DcRunStats_Cmd(int isState, u8 cmd, int pool);
+            DcRunStats_Cmd(sIsState[cmd], cmd, dlcull_in_pool(dl));
+        }
+#endif
+#ifdef DC_TEST_STATESKIP
+        /* test only (the picture is wrong): from input poll 500, skip every texture/combiner/colour/
+           other-mode command in static display lists (not this frame's gfx pool), keeping geometry,
+           matrices and lighting -- the most a replay cache of static lists could save */
+        {
+            extern u32 gDcTestPollNow;
+            if (gDcTestPollNow >= 500 && !dlcull_in_pool(dl)) {
+                switch (cmd) {
+                    case G_SETTIMG: case G_SETTILE: case G_SETTILESIZE: case G_LOADBLOCK: case G_LOADTLUT:
+                    case G_LOADTILE: case G_SETCOMBINE: case G_SETPRIMCOLOR: case G_SETENVCOLOR:
+                    case G_SETOTHERMODE_H: case G_SETOTHERMODE_L: case G_TEXTURE: case G_SETFOGCOLOR:
+                    case G_RDPSETOTHERMODE:
+                        continue;
+                    default:
+                        break;
+                }
+            }
+        }
+#endif
+#ifdef DC_CMD_STATS
+        /* test: per opcode, how many commands repeat the last one of that opcode word for word */
+        {
+            extern u32 gDcCmdN[256], gDcCmdSame[256], gDcCmdLast0[256], gDcCmdLast1[256];
+            gDcCmdN[cmd]++;
+            if (gDcCmdLast0[cmd] == w0 && gDcCmdLast1[cmd] == w1) gDcCmdSame[cmd]++;
+            gDcCmdLast0[cmd] = w0;
+            gDcCmdLast1[cmd] = w1;
+        }
+#endif
         switch (cmd) {
             case G_VTX:
                 GEO_CHAIN();
@@ -8841,8 +9395,28 @@ static void walk_dl_body(Gfx* dl, int depth) {
 #if DC_AUTOCULL
                 if (sDlSkipGeo) break;
 #endif
+#ifdef DC_EMIT_STATS
+                {
+                    /* would a 4-vertex strip serve this pair? both on the fast path, one shared edge */
+                    const u32 f0 = gDcEs[0];
+                    push_triangle(((w0 >> 16) & 0xFF) >> 1, ((w0 >> 8) & 0xFF) >> 1, (w0 & 0xFF) >> 1);
+                    const u32 f1 = gDcEs[0];
+                    push_triangle(((w1 >> 16) & 0xFF) >> 1, ((w1 >> 8) & 0xFF) >> 1, (w1 & 0xFF) >> 1);
+                    const u32 f2 = gDcEs[0];
+                    const int a0 = (w0 >> 17) & 0x7F, a1 = (w0 >> 9) & 0x7F, a2 = (w0 >> 1) & 0x7F;
+                    const int b0 = (w1 >> 17) & 0x7F, b1 = (w1 >> 9) & 0x7F, b2 = (w1 >> 1) & 0x7F;
+                    const int shared = (a0 == b0 || a0 == b1 || a0 == b2) + (a1 == b0 || a1 == b1 || a1 == b2) +
+                                       (a2 == b0 || a2 == b1 || a2 == b2);
+                    gDcEsPairs++;
+                    if (f1 - f0 == 1 && f2 - f1 == 1) {
+                        gDcEsPairsFast++;
+                        if (shared == 2) gDcEsPairsQuad++;
+                    }
+                }
+#else
                 push_triangle(((w0 >> 16) & 0xFF) >> 1, ((w0 >> 8) & 0xFF) >> 1, (w0 & 0xFF) >> 1);
                 push_triangle(((w1 >> 16) & 0xFF) >> 1, ((w1 >> 8) & 0xFF) >> 1, (w1 & 0xFF) >> 1);
+#endif
                 break;
             case G_QUAD:
                 GEO_CHAIN();
@@ -9091,6 +9665,15 @@ static void walk_dl_body(Gfx* dl, int depth) {
                 sCurTexAddr = w1;
                 break;
             case G_SETPRIMCOLOR:
+#ifndef DC_NO_REDUN_SKIP
+                /* the colour and LOD fraction already in force (~half of them in Clock Town):
+                   everything below would recompute the same values */
+                {
+                    const u64 k = ((u64)(w0 & 0xFF) << 32) | w1;
+                    if (k == sPrimKey && !DC_REDUN_NO_COL) break;
+                    sPrimKey = k;
+                }
+#endif
                 sEmitCacheDirty = 1;
                 sCombCacheDirty = 1;
                 sCcColorVer++;
@@ -9105,6 +9688,10 @@ static void walk_dl_body(Gfx* dl, int depth) {
                 
                 break;
             case G_SETENVCOLOR:
+#ifndef DC_NO_REDUN_SKIP
+                if ((u64)w1 == sEnvKey && !DC_REDUN_NO_COL) break;
+                sEnvKey = w1;
+#endif
                 sEmitCacheDirty = 1;
                 sCombCacheDirty = 1;
                 sCcColorVer++;
@@ -9158,7 +9745,7 @@ static void walk_dl_body(Gfx* dl, int depth) {
                 break;
             case G_SETCOMBINE:
                 TIMED(sWalkCombineNs, handle_setcombine(w0, w1));
-                TIMED(sWalkCombineNs, cc_update_state());
+                if (!sCombSame) TIMED(sWalkCombineNs, cc_update_state());
                 break;
             case G_SETOTHERMODE_L:
                 TIMED(sWalkOmodeNs, handle_setothermode_l(w0, w1));
@@ -9609,6 +10196,52 @@ void pc_process_displaylist(Gfx* dl) {
 
     uint64_t _tFlush1 = timer_ns_gettime64();
     sFrameFlushNs += _tFlush1 - _tWalk1;   /* list-finalize + TR/PT flushes (CPU submit) */
+#ifdef DC_CMD_STATS
+    {
+        extern u32 gDcCmdN[256], gDcCmdSame[256];
+        static u32 sCsFrames;
+        if (++sCsFrames == 300) {
+            char line[512];
+            int len = 0;
+            for (int c = 0; c < 256; c++) {
+                if (gDcCmdN[c] >= 300 && len < 480)
+                    len += snprintf(line + len, sizeof(line) - len, " %02X:%u/%u", c, (unsigned)(gDcCmdN[c] / 300),
+                                    (unsigned)(gDcCmdSame[c] / 300));
+                gDcCmdN[c] = gDcCmdSame[c] = 0;
+            }
+            line[len] = 0;
+            printf("CMDSTATS per frame op:count/repeats%s\n", line);
+            sCsFrames = 0;
+        }
+    }
+#endif
+#ifdef DC_EMIT_STATS
+    {
+        static u32 sEsFrames;
+        if (++sEsFrames == 300) {
+            printf("EMITSTATS per frame: fast %u twotex %u pt %u tr %u zconst %u decal %u other %u | headers %u texhdr rebuilds %u evc_fill %u\n",
+                   (unsigned)(gDcEs[0] / 300), (unsigned)(gDcEs[1] / 300), (unsigned)(gDcEs[2] / 300), (unsigned)(gDcEs[4] / 300),
+                   (unsigned)(gDcEs[8] / 300), (unsigned)(gDcEs[16] / 300),
+                   (unsigned)((gDcEs[3] + gDcEs[5] + gDcEs[6] + gDcEs[7] + gDcEs[9] + gDcEs[10] + gDcEs[12] + gDcEs[17] + gDcEs[18] + gDcEs[20]) / 300),
+                   (unsigned)(gDcEsHdr / 300), (unsigned)(gDcEsRebuild / 300), (unsigned)(gDcEsEvc / 300));
+            printf("EMITPAIRS per frame: TRI2 %u, both fast-emitted %u, of those sharing an edge %u\n",
+                   (unsigned)(gDcEsPairs / 300), (unsigned)(gDcEsPairsFast / 300), (unsigned)(gDcEsPairsQuad / 300));
+            {
+                extern u32 gDcEsResolve, gDcEsResolveSame;
+                printf("EMITRESOLVE per frame: render-tile resolves %u, same texture as bound %u\n",
+                       (unsigned)(gDcEsResolve / 300), (unsigned)(gDcEsResolveSame / 300));
+                gDcEsResolve = gDcEsResolveSame = 0;
+            }
+            gDcEsPairs = gDcEsPairsFast = gDcEsPairsQuad = 0;
+            for (int k = 0; k < 32; k++) gDcEs[k] = 0;
+            gDcEsHdr = gDcEsRebuild = gDcEsEvc = 0;
+            sEsFrames = 0;
+        }
+    }
+#endif
+#ifdef DC_RUN_STATS
+    DcRunStats_Report();
+#endif
 #if DC_AUTOCULL
 #ifdef DC_HORSE_LOG
     if (sHorseDls) printf("HCULL dls%u skipped%u learning%u never%u srcmiss%u clr%u\n", (unsigned)sHorseDls, (unsigned)sHorseSkipped,
@@ -9983,7 +10616,7 @@ void pc_process_displaylist(Gfx* dl) {
         printf("FPS: %.1f  avg %.1fms  min %.1fms  max %.1fms  (%lu frames)\n",
                fps, avgMs, minMs, maxMs, (unsigned long)sPC_Frames);
 #ifdef DC_PERF
-        { static u32 sLastBakes, sLastRc; static uint64_t sLastNs; printf("PRODBAKES %u %.2fms RECOLORS %u EVC hit %u miss %u\n", (unsigned)(gDcProdBakes - sLastBakes), (double)(gDcProdBakeNs - sLastNs) / 1e6, (unsigned)(gDcRecolorBakes - sLastRc), (unsigned)gDcEvcHit, (unsigned)gDcEvcMiss); gDcEvcHit = gDcEvcMiss = 0; sLastBakes = gDcProdBakes; sLastNs = gDcProdBakeNs; sLastRc = gDcRecolorBakes; }
+        { static u32 sLastBakes, sLastRc; static uint64_t sLastNs; extern volatile u32 gDcAudReads, gDcAudBytes, gDcAudUs; printf("AUDREADS %u, %u KB, %u ms\n", (unsigned)gDcAudReads, (unsigned)(gDcAudBytes >> 10), (unsigned)(gDcAudUs / 1000)); gDcAudReads = gDcAudBytes = gDcAudUs = 0; extern u32 gDcProdDecodes, gDcProdDecodeCI; printf("PRODDECODES %u (CI %u)\n", (unsigned)gDcProdDecodes, (unsigned)gDcProdDecodeCI); gDcProdDecodes = gDcProdDecodeCI = 0; printf("PRODBAKES %u %.2fms RECOLORS %u EVC hit %u miss %u\n", (unsigned)(gDcProdBakes - sLastBakes), (double)(gDcProdBakeNs - sLastNs) / 1e6, (unsigned)(gDcRecolorBakes - sLastRc), (unsigned)gDcEvcHit, (unsigned)gDcEvcMiss); gDcEvcHit = gDcEvcMiss = 0; sLastBakes = gDcProdBakes; sLastNs = gDcProdBakeNs; sLastRc = gDcRecolorBakes; }
 #endif
 #ifdef DC_PERF_HUD
         {
