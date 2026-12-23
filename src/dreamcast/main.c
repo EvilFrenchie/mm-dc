@@ -1190,6 +1190,10 @@ static void pvr_rebuild_tex_header(TextureCacheEntry* entry);
 static void pvr_submit_quad_col(float x0, float y0, float x1, float y1, float z, u32 argb);
 static void pvr_submit_quad_tex(float x0, float y0, float x1, float y1, float z,
                                 float u0, float v0, float u1, float v1, u32 argb, int flip);
+/* Offset colour of the textured quads pvr_submit_quad_tex and tr_defer_quad_2d emit (0 = none):
+   a texrect whose combiner ends in + ENV or + PRIM sets it around its own quad (see
+   draw_texrect_impl); its header then enables the offset colour. */
+static u32 sQuadOargb;
 
 /* set PVR vertex fog color register */
 static void pvr_vertfog_color(float a, float r, float g, float b) {
@@ -4934,7 +4938,7 @@ static int tr_defer_quad_2d(const pvr_poly_hdr_t* hdr, float x0, float y0, float
         mv->x = vx[ix[i]]; mv->y = vy[ix[i]]; mv->z = z;
         mv->u = vu[ix[i]]; mv->v = vv[ix[i]];
         mv->u0 = 0.0f; mv->v0 = 0.0f;
-        mv->argb = argb; mv->oargb = 0;
+        mv->argb = argb; mv->oargb = sQuadOargb;
     }
     sPvrNeedHeader = 1;   /* next live batch must not merge into this one */
     return 1;
@@ -5092,7 +5096,7 @@ static void pvr_submit_quad_tex(float x0, float y0, float x1, float y1, float z,
         vert->flags = ((i == 3)) ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         vert->x = vx[i]; vert->y = vy[i]; vert->z = z;
         vert->u = vu[i]; vert->v = vv[i];
-        vert->argb = argb; vert->oargb = 0;
+        vert->argb = argb; vert->oargb = sQuadOargb;
         pvr_dr_commit(vert);
     }
     sPvrFrameBytes += 4 * 32;
@@ -5749,6 +5753,27 @@ static void draw_texrect_impl(u32 w0, u32 w1, u32 w2, u32 w3, int flip) {
     u8 cb = (u8)(cc_out[2] * 255.0f);
     u8 ca = (u8)(cc_out[3] * 255.0f);
     u32 argb = vismono_argb((ca << 24) | (cr << 16) | (cg << 8) | cb);
+    /* The combiner's last term when it goes through the offset colour (sDoAdd: ENV or PRIM,
+       added after texturing). get_combiner_color leaves it out of the colour above for the
+       offset to add, as triangles do; a texrect without it lost the term. The life hearts,
+       (PRIM - ENV) * TEXEL0 + ENV, drew as TEXEL0 * (PRIM - ENV): darker, pure red, black
+       outlines instead of the N64's muted red with ENV-coloured ones. */
+    u32 oargb = 0;
+    {
+        const float* add = (sDoAdd == 1 || sDoAdd == 2) ? sEnvColor : (sDoAdd == 3 || sDoAdd == 6) ? sPrimColor : NULL;
+
+        if (add != NULL) {
+            oargb = 0xFF000000u | ((u32)(u8)(add[0] * 255.0f) << 16) | ((u32)(u8)(add[1] * 255.0f) << 8) |
+                    (u32)(u8)(add[2] * 255.0f);
+        } else if (sDoAdd == 10) {
+            oargb = 0xFFFF0000u;
+        }
+        if ((oargb & 0x00FFFFFFu) == 0) {
+            oargb = 0; /* adds nothing (a black ENV: message text) */
+        } else {
+            oargb = vismono_argb(oargb);
+        }
+    }
 #ifdef DC_MAGIC_TRACE
     if (x1 > 56.0f && x0 < 140.0f && y1 > 72.0f && y0 < 90.0f && (sDbgFrameNo % 60) == 0)
         printf("MAGICTRACE z %.4f defer %d list %d rect %.0f,%.0f-%.0f,%.0f f%u argb %08X blend %d at %d mt %d prod %d rec %d/%d texfmt %d/%d id %p cm %08X%08X oml %08X\n",
@@ -5813,7 +5838,8 @@ static void draw_texrect_impl(u32 w0, u32 w1, u32 w2, u32 w3, int flip) {
                       pvr_tex_filter());
     /* Use REPLACE when combiner says texture is unmodulated (white vertex),
        MODULATEALPHA otherwise to multiply texture by the combiner color. */
-    cxt.txr.env = (argb == 0xFFFFFFFF) ? PVR_TXRENV_REPLACE : PVR_TXRENV_MODULATEALPHA;
+    cxt.txr.env = (argb == 0xFFFFFFFF && oargb == 0) ? PVR_TXRENV_REPLACE : PVR_TXRENV_MODULATEALPHA;
+    cxt.gen.specular = (oargb != 0) ? PVR_SPECULAR_ENABLE : PVR_SPECULAR_DISABLE;
     /* Set UV clamp/flip from the tile's wrap modes (health/magic bars need this) */
     {
         u32 cms = sTiles[tile].cms;
@@ -5885,9 +5911,11 @@ static void draw_texrect_impl(u32 w0, u32 w1, u32 w2, u32 w3, int flip) {
         }
     }
 #endif
+    sQuadOargb = oargb;
     if (defer2d) {
         if (tr_defer_quad_2d(&hdr, x0, y0, x1, y1, rz,
                              u0, v0_uv, u1, v1_uv, argb)) {
+            sQuadOargb = 0;
             PROF_END(sPF_Draw2D);
             return;
         }
@@ -5901,6 +5929,7 @@ static void draw_texrect_impl(u32 w0, u32 w1, u32 w2, u32 w3, int flip) {
     shz_sq_memcpy32_1(pvr_dr_target(sDrState), &hdr);
     sPvrFrameBytes += 32;
     pvr_submit_quad_tex(x0, y0, x1, y1, rz, u0, v0_uv, u1, v1_uv, argb, flip);
+    sQuadOargb = 0;
     PROF_END(sPF_Draw2D);
 }
 
