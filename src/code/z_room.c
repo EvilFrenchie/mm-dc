@@ -630,10 +630,21 @@ s32 Room_ProcessRoomRequest(PlayState* play, RoomContext* roomCtx) {
     if (roomCtx->status == 1) {
         if (osRecvMesg(&roomCtx->loadQueue, NULL, OS_MESG_NOBLOCK) == 0) {
 #if defined(DC_HITCH_LOG) && !defined(DC_HITCH_QUIET)
-            printf("ROOMLOAD g%u ready room %d\n", (unsigned)play->gameplayFrames, roomCtx->curRoom.num);
+            {
+                extern u32 gDcRoomCacheHits, gDcRoomCacheMisses, gDcRoomCachePrefetched;
+
+                printf("ROOMLOAD g%u ready room %d (cache hits %u misses %u read ahead %u)\n",
+                       (unsigned)play->gameplayFrames, roomCtx->curRoom.num, (unsigned)gDcRoomCacheHits,
+                       (unsigned)gDcRoomCacheMisses, (unsigned)gDcRoomCachePrefetched);
+            }
 #endif
             roomCtx->status = 0;
             roomCtx->curRoom.segment = roomCtx->roomRequestAddr;
+#ifdef __DREAMCAST__
+            /* rooms come back often (Woods of Mystery): keep the scene's rooms in RAM */
+            DmaMgr_PrefetchRooms(play->roomList.romFiles, &play->roomList.romFiles[0].vromStart, sizeof(RomFile),
+                                 play->roomList.count);
+#endif
             gSegments[0x03] = OS_K0_TO_PHYSICAL(roomCtx->curRoom.segment);
 
             Scene_ExecuteCommands(play, roomCtx->curRoom.segment);

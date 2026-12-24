@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include "z64dma.h"
 
 #include "dreamcast/vrom_table.h"
@@ -1531,6 +1532,267 @@ void DcPerfHud_Draw(GfxPrint* printer) {
 #endif
 }
 
+
+/*
+ * Room file cache. Room files are read on the background loader when Link crosses into a
+ * room, and the room is not drawn until its file lands; on a CD-R each read is a seek of a
+ * few hundred ms, so rooms swapped back and forth (Woods of Mystery) kept going blank and
+ * any game-thread read waited behind them. Room files are small (a scene's rooms are
+ * typically 30-150 KB packed), so the packed .lzd (or the .bin when there is none) of each
+ * room read is kept in RAM (96 KB, least recently used dropped first, only while 256 KB of
+ * RAM stays free), and once a room of a scene
+ * has landed the scene's other rooms are read ahead while the loader is idle. Emptied when
+ * a game state ends (scene change), when RAM is needed most.
+ */
+u32 gDcRoomCacheHits, gDcRoomCacheMisses, gDcRoomCachePrefetched;
+#ifndef DC_NO_ROOM_CACHE
+#define ROOMCACHE_MAX 24
+#define ROOMCACHE_BUDGET (96 * 1024)
+#define ROOMCACHE_RAM_FLOOR (256 * 1024) /* never take free RAM (as the HEAP line counts it) below this;
+                                             the game's own low is about 387 KB */
+typedef struct {
+    const char* name; /* segment name (static string) */
+    u8* data;
+    u32 bytes;        /* allocated */
+    u32 rawSize;      /* the .bin's size */
+    u32 lastUse;
+    u8 packed;
+} DcRoomEnt;
+static DcRoomEnt sRoomCache[ROOMCACHE_MAX];
+static u32 sRoomCacheBytes = 0, sRoomCacheTick = 0;
+static mutex_t sRoomCacheLock = RECURSIVE_MUTEX_INITIALIZER;
+static uintptr_t sRoomPrefetch[32];
+static volatile u32 sRoomPrefetchN = 0, sRoomPrefetchAt = 0;
+static volatile int sRoomPrefetchBusy = 0;
+static const void* sRoomPrefetchList = NULL;
+
+static const VromEntry* find_segment(uintptr_t vrom);
+
+static int DcRoomCache_IsRoom(const char* name) {
+    return strstr(name, "_room_") != NULL;
+}
+
+static u32 DcRoomCache_FreeRam(void) {
+    extern void* sbrk(intptr_t);
+    struct mallinfo mi = mallinfo();
+    u32 top = (u32)(uintptr_t)sbrk(0);
+
+    u32 room = 0x8D000000u - 0x10000u - top; /* the top 64 KB is the stack's */
+
+    return (u32)mi.fordblks + (room > 0x01000000u ? 0 : room);
+}
+
+/* Copies [offset, offset + size) of the cached file into ram. Returns 1 on a hit. */
+static int DcRoomCache_Read(const char* name, u32 offset, void* ram, u32 size) {
+    int i;
+
+    mutex_lock(&sRoomCacheLock);
+    for (i = 0; i < ROOMCACHE_MAX; i++) {
+        DcRoomEnt* e = &sRoomCache[i];
+
+        if (e->data != NULL && e->name == name) {
+            e->lastUse = ++sRoomCacheTick;
+            if (e->packed) {
+                DcResident r = { name, e->data, e->rawSize, 2 };
+
+                DcLzc_Read(&r, offset, ram, size);
+            } else {
+                dma_copy_clamped(ram, e->data, e->rawSize, offset, size);
+            }
+            mutex_unlock(&sRoomCacheLock);
+            return 1;
+        }
+    }
+    mutex_unlock(&sRoomCacheLock);
+    return 0;
+}
+
+static int DcRoomCache_Has(const char* name) {
+    int i, hit = 0;
+
+    mutex_lock(&sRoomCacheLock);
+    for (i = 0; i < ROOMCACHE_MAX; i++) {
+        if (sRoomCache[i].data != NULL && sRoomCache[i].name == name) hit = 1;
+    }
+    mutex_unlock(&sRoomCacheLock);
+    return hit;
+}
+
+/* Reads the room file from disc into a new entry. evict = 0 (read-ahead) stops at the
+   budget instead of dropping older rooms. Returns 1 if the file is now cached, 2 if it is
+   too big to keep, 0 if it could not be kept (budget, RAM or a read error). */
+static int DcRoomCache_Fill(const char* name, int evict) {
+    const DcDiscFile* f;
+    const DcDiscFile* z;
+    const DcDiscFile* src;
+    u32 bytes;
+    u8* buf;
+    int i, slot = -1, ok;
+
+    if (sDiscIndex == NULL || (f = DcDisc_Find(name, ".bin")) == NULL || f->size == 0) {
+        return 0;
+    }
+    z = DcDisc_Find(name, ".lzd");
+    src = (z != NULL && z->size < f->size) ? z : f;
+    bytes = (src->size + 2047) & ~2047u;
+    if (bytes > ROOMCACHE_BUDGET / 2) {
+        return 2; /* too big to keep: not an error for the read-ahead */
+    }
+    mutex_lock(&sRoomCacheLock);
+    for (;;) {
+        int lru = -1, empty = -1;
+
+        for (i = 0; i < ROOMCACHE_MAX; i++) {
+            if (sRoomCache[i].data == NULL) {
+                if (empty < 0) empty = i;
+            } else if (sRoomCache[i].data != (u8*)1 && /* not one being filled */
+                       (lru < 0 || sRoomCache[i].lastUse < sRoomCache[lru].lastUse)) {
+                lru = i;
+            }
+        }
+        if (empty >= 0 && sRoomCacheBytes + bytes <= ROOMCACHE_BUDGET) {
+            slot = empty;
+            break;
+        }
+        if (!evict || lru < 0) {
+            break;
+        }
+        free(sRoomCache[lru].data);
+        sRoomCacheBytes -= sRoomCache[lru].bytes;
+        sRoomCache[lru].data = NULL;
+    }
+    if (slot >= 0) {
+        /* reserve the slot so another thread doesn't take it */
+        sRoomCache[slot].data = (u8*)1;
+        sRoomCache[slot].name = NULL;
+        sRoomCache[slot].bytes = bytes;
+        sRoomCacheBytes += bytes;
+    }
+    mutex_unlock(&sRoomCacheLock);
+    if (slot < 0) {
+        return 0;
+    }
+    buf = (DcRoomCache_FreeRam() >= ROOMCACHE_RAM_FLOOR + bytes) ? memalign(32, bytes) : NULL;
+    ok = 0;
+    if (buf != NULL) {
+        mutex_lock(&sDmaLock);
+        ok = (DcDisc_ReadRange(src->sector, 0, buf, bytes, bytes) == 0);
+        mutex_unlock(&sDmaLock);
+        if (ok && src == z) {
+            const u32* h = (const u32*)buf;
+
+            ok = (memcmp(buf, "LZC1", 4) == 0 && h[1] == f->size && h[2] != 0 && h[2] <= DCLZC_CHUNK_MAX &&
+                  h[3] != 0 && (h[3] - 1) * h[2] < f->size && h[3] * h[2] >= f->size &&
+                  16 + (h[3] + 1) * 4 + h[4 + h[3]] <= z->size);
+        }
+    }
+    mutex_lock(&sRoomCacheLock);
+    if (ok) {
+        sRoomCache[slot].name = name;
+        sRoomCache[slot].data = buf;
+        sRoomCache[slot].rawSize = f->size;
+        sRoomCache[slot].packed = (src == z);
+        sRoomCache[slot].lastUse = ++sRoomCacheTick;
+    } else {
+        free(buf);
+        sRoomCache[slot].data = NULL;
+        sRoomCacheBytes -= bytes;
+    }
+    mutex_unlock(&sRoomCacheLock);
+    return ok;
+}
+
+/* Game thread, when a room has landed: read the scene's other rooms ahead (once per scene). */
+void DmaMgr_PrefetchRooms(const void* list, const uintptr_t* vromStarts, int stride, int count) {
+    int i, j, n = 0;
+
+    if (list == sRoomPrefetchList) {
+        return;
+    }
+    mutex_lock(&sRoomCacheLock);
+    sRoomPrefetchList = list;
+    for (i = 0; i < count && n < 32; i++) {
+        sRoomPrefetch[n++] = *(const uintptr_t*)((const u8*)vromStarts + i * stride);
+    }
+    /* in disc order: the scene's rooms sit together, so this is close to one sweep */
+    for (i = 1; i < n; i++) {
+        for (j = i; j > 0 && DmaMgr_DiscSector(sRoomPrefetch[j - 1]) > DmaMgr_DiscSector(sRoomPrefetch[j]); j--) {
+            uintptr_t t = sRoomPrefetch[j];
+            sRoomPrefetch[j] = sRoomPrefetch[j - 1];
+            sRoomPrefetch[j - 1] = t;
+        }
+    }
+    sRoomPrefetchAt = 0;
+    sRoomPrefetchN = n;
+    mutex_unlock(&sRoomCacheLock);
+}
+
+/* Background loader, when it has nothing queued: read one room ahead. Returns 1 if it did
+   any work (call again), 0 when there is nothing left. */
+static int DcRoomCache_PrefetchOne(void) {
+    for (;;) {
+        const VromEntry* seg;
+        uintptr_t vrom;
+
+        mutex_lock(&sRoomCacheLock);
+        if (sRoomPrefetchAt >= sRoomPrefetchN) {
+            mutex_unlock(&sRoomCacheLock);
+            return 0;
+        }
+        vrom = sRoomPrefetch[sRoomPrefetchAt++];
+        sRoomPrefetchBusy = 1;
+        mutex_unlock(&sRoomCacheLock);
+        seg = find_segment(vrom);
+        if (seg != NULL && DcRoomCache_IsRoom(seg->name) && !DcRoomCache_Has(seg->name)) {
+            int r = DcRoomCache_Fill(seg->name, 0);
+
+            if (r == 1) {
+                gDcRoomCachePrefetched++;
+            } else if (r == 0) {
+                mutex_lock(&sRoomCacheLock);
+                sRoomPrefetchAt = sRoomPrefetchN; /* over budget or out of RAM: stop */
+                mutex_unlock(&sRoomCacheLock);
+            }
+            sRoomPrefetchBusy = 0;
+            return 1;
+        }
+        sRoomPrefetchBusy = 0;
+    }
+}
+
+/* When a game state ends: drop the read-ahead list and every cached room. */
+void DmaMgr_RoomCacheFlush(void) {
+    int i;
+
+    mutex_lock(&sRoomCacheLock);
+    sRoomPrefetchN = 0;
+    sRoomPrefetchAt = 0;
+    sRoomPrefetchList = NULL;
+    mutex_unlock(&sRoomCacheLock);
+    while (sRoomPrefetchBusy) {
+        thd_sleep(1);
+    }
+    mutex_lock(&sRoomCacheLock);
+    for (i = 0; i < ROOMCACHE_MAX; i++) {
+        if (sRoomCache[i].data != NULL && sRoomCache[i].data != (u8*)1) {
+            free(sRoomCache[i].data);
+            sRoomCache[i].data = NULL;
+        }
+    }
+    sRoomCacheBytes = 0;
+    for (i = 0; i < ROOMCACHE_MAX; i++) {
+        if (sRoomCache[i].data == (u8*)1) sRoomCacheBytes += sRoomCache[i].bytes;
+    }
+    mutex_unlock(&sRoomCacheLock);
+}
+#else
+void DmaMgr_PrefetchRooms(const void* list, const uintptr_t* vromStarts, int stride, int count) {
+    (void)list; (void)vromStarts; (void)stride; (void)count;
+}
+void DmaMgr_RoomCacheFlush(void) {
+}
+#endif
+
 static s32 DmaMgr_DmaRomToRamImpl(uintptr_t rom, void* ram, size_t size) {
 #else
 static s32 DmaMgr_DmaRomToRamUnlocked(uintptr_t rom, void* ram, size_t size) {
@@ -1567,6 +1829,18 @@ static s32 DmaMgr_DmaRomToRamUnlocked(uintptr_t rom, void* ram, size_t size) {
             return 0;
         }
     }
+#ifndef DC_NO_ROOM_CACHE
+    if (DcRoomCache_IsRoom(seg->name)) {
+        if (DcRoomCache_Read(seg->name, offset, ram, size)) {
+            gDcRoomCacheHits++;
+            return 0;
+        }
+        gDcRoomCacheMisses++;
+        if (DcRoomCache_Fill(seg->name, 1) == 1 && DcRoomCache_Read(seg->name, offset, ram, size)) {
+            return 0;
+        }
+    }
+#endif
     return DmaMgr_ReadFromDiscLocked(seg, offset, ram, size);
 }
 
@@ -2075,7 +2349,16 @@ static void* DmaMgr_BackgroundThread(void* arg) {
     for (;;) {
         DcBgLoad* load;
 
+#ifndef DC_NO_ROOM_CACHE
+        if (sem_trywait(&sBgSem) != 0) {
+            if (DcRoomCache_PrefetchOne()) {
+                continue;
+            }
+            sem_wait(&sBgSem);
+        }
+#else
         sem_wait(&sBgSem);
+#endif
         load = &sBgLoads[sBgDone % DC_BG_MAX];
         DmaMgr_DmaRomToRamUnlocked(load->vrom, load->ram, load->size); /* cache invalidated in PumpBackground */
         sBgDone++;

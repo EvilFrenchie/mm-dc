@@ -1141,6 +1141,34 @@ void Play_UpdateMain(PlayState* this) {
     }
 }
 
+#ifdef DC_TEST_ROOMCYCLE
+#include <stdio.h>
+/* Test only: swap rooms the way En_Holl does, without moving Link (scene collision stays): from
+   frame 200, every 45 frames either start loading the next room of a fixed list (the current
+   room stays as the previous room) or, once it has landed, finish the change. Woods of Mystery
+   room numbers; with -DDC_HITCH_LOG the ROOMLOAD lines give each load's frames. */
+static void Play_DcRoomCycle(PlayState* play) {
+    static const s8 sRooms[] = { 5, 8, 5, 8, 2, 5, 8, 4, 7, 8, 5, 8, 1, 4, 5, 8 };
+    static s32 sAt = 0;
+    u32 f = play->state.frames;
+
+    if (f < 200 || ((f - 200) % 45) != 0 || play->roomCtx.status != 0) return;
+    if (play->roomCtx.prevRoom.num >= 0) {
+        Room_FinishRoomChange(play, &play->roomCtx);
+    } else if (sAt < (s32)ARRAY_COUNT(sRooms) * 2) {
+        s32 room = sRooms[sAt % ARRAY_COUNT(sRooms)];
+
+        sAt++;
+        if (room != play->roomCtx.curRoom.num) {
+            printf("ROOMCYCLE g%u room %d -> %d\n", (unsigned)play->gameplayFrames, play->roomCtx.curRoom.num, room);
+            Room_RequestNewRoom(play, &play->roomCtx, room);
+        }
+    } else if (sAt++ == (s32)ARRAY_COUNT(sRooms) * 2) {
+        printf("ROOMCYCLE done\n");
+    }
+}
+#endif
+
 #ifdef DC_TEST_ROOMHOP
 #include <stdio.h>
 /* Test only: exercise every open room change (En_Holl planes) in a scene. From frame 200, every
@@ -1148,7 +1176,11 @@ void Play_UpdateMain(PlayState* this) {
    current room's side, then slide him 5 units a frame through the plane (60 frames). Room loads
    are logged with -DDC_HITCH_LOG (ROOMLOAD lines). */
 static void Play_DcRoomHop(PlayState* play) {
-    static s32 sNext = 0, sHop = -1;
+#ifdef DC_TEST_ROOMHOP_FIRST
+    static s32 sNext = DC_TEST_ROOMHOP_FIRST, sHop = -1, sForce = 1; /* first hop: this transition, from side 0 */
+#else
+    static s32 sNext = 0, sHop = -1, sForce = 0;
+#endif
     static f32 sDirX, sDirZ, sX, sY, sZ;
     Player* player = GET_PLAYER(play);
     u32 f = play->state.frames;
@@ -1164,17 +1196,26 @@ static void Play_DcRoomHop(PlayState* play) {
 
             if ((e->id & 0x1FFF) != ACTOR_EN_HOLL) continue;
             if ((((e->params >> 7) & 7) != 0) && (((e->params >> 7) & 7) != 2)) continue; /* room planes only: no exits, no vertical */
-            if (e->sides[0].room != cur && e->sides[1].room != cur) continue;
+            if (!sForce && e->sides[0].room != cur && e->sides[1].room != cur) continue;
             {
-                f32 sgn = (e->sides[0].room == cur) ? 1.0f : -1.0f; /* side 0 is the plane's -z */
+                f32 sgn = (sForce || e->sides[0].room == cur) ? 1.0f : -1.0f; /* side 0 is the plane's -z */
+
+                sForce = 0;
 
                 sDirX = Math_SinS(e->rotY) * sgn;
                 sDirZ = Math_CosS(e->rotY) * sgn;
-                sX = e->pos.x - sDirX * 150.0f;
+#ifndef DC_TEST_ROOMHOP_RUN
+#define DC_TEST_ROOMHOP_RUN 150 /* units before the plane */
+#endif
+                sX = e->pos.x - sDirX * (f32)DC_TEST_ROOMHOP_RUN;
                 sY = e->pos.y;
-                sZ = e->pos.z - sDirZ * 150.0f;
+                sZ = e->pos.z - sDirZ * (f32)DC_TEST_ROOMHOP_RUN;
                 sHop = 0;
+#ifdef DC_TEST_ROOMHOP_PINGPONG
+                sNext = i; /* back through the same plane next time */
+#else
                 sNext = i + 1;
+#endif
                 printf("ROOMHOP g%u transition %d room %d -> %d\n", (unsigned)play->gameplayFrames, i, cur,
                        (e->sides[0].room == cur) ? e->sides[1].room : e->sides[0].room);
             }
@@ -1182,9 +1223,11 @@ static void Play_DcRoomHop(PlayState* play) {
         }
     }
     if (sHop >= 0 && sHop < 60) {
-        player->actor.world.pos.x = sX + sDirX * 5.0f * sHop;
+        f32 step = (2.0f * DC_TEST_ROOMHOP_RUN) / 60.0f;
+
+        player->actor.world.pos.x = sX + sDirX * step * sHop;
         player->actor.world.pos.y = sY;
-        player->actor.world.pos.z = sZ + sDirZ * 5.0f * sHop;
+        player->actor.world.pos.z = sZ + sDirZ * step * sHop;
         sHop++;
     }
 }
@@ -1194,6 +1237,9 @@ static void Play_DcRoomHop(PlayState* play) {
 void Play_Update(PlayState* this) {
 #ifdef DC_TEST_ROOMHOP
     Play_DcRoomHop(this);
+#endif
+#ifdef DC_TEST_ROOMCYCLE
+    Play_DcRoomCycle(this);
 #endif
 #ifdef DC_PROFILE
     {

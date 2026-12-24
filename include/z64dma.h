@@ -56,6 +56,9 @@ s32 DmaMgr_RequestBackground(DmaRequest* req, void* ram, uintptr_t vrom, size_t 
                              void* msg);
 void DmaMgr_PumpBackground(void);
 void DmaMgr_WaitBackgroundIdle(void);
+/* Room file cache: read a scene's rooms ahead; empty it when a game state ends. */
+void DmaMgr_PrefetchRooms(const void* list, const uintptr_t* vromStarts, int stride, int count);
+void DmaMgr_RoomCacheFlush(void);
 #endif
 
 #endif

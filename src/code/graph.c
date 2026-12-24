@@ -519,6 +519,7 @@ void Graph_ThreadEntry(void* arg) {
 
 #ifdef __DREAMCAST__
         DmaMgr_WaitBackgroundIdle(); /* nothing may still be loading into this state's memory */
+        DmaMgr_RoomCacheFlush();
 #endif
         GameState_Destroy(gameState);
         free(gameState);
